@@ -1,0 +1,813 @@
+#ifndef __APPLE__
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
+#include "core/K93DeskHostStore.h"
+#include "core/K93DeskWOL.h"
+#include "core/K93JSON.h"
+#include "core/K93SQLite.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define K93_DESK_STORE_MAX_FILE_BYTES (2u * 1024u * 1024u)
+
+static void k93_desk_copy_str(char *dst, size_t dst_cap, const char *src) {
+    if (!dst || dst_cap == 0u) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= dst_cap) {
+        len = dst_cap - 1u;
+    }
+    if (len > 0u) {
+        memcpy(dst, src, len);
+    }
+    dst[len] = '\0';
+}
+
+static void k93_desk_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0u) {
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0u) {
+        *p++ = 0u;
+    }
+}
+
+static void k93_desk_set_err(char *err_buf, size_t err_cap, const char *msg) {
+    if (err_buf && err_cap > 0u) {
+        k93_desk_copy_str(err_buf, err_cap, msg ? msg : "invalid profile");
+    }
+}
+
+static bool k93_desk_str_has_visible_chars(const char *s) {
+    if (!s) {
+        return false;
+    }
+    for (size_t i = 0u; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c > 0x20u && c != 0x7Fu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool k93_desk_str_is_valid_host_token(const char *s) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0u; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20u || c >= 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool k93_desk_is_hex_sha256(const char *s) {
+    if (!s) {
+        return false;
+    }
+    size_t len = strlen(s);
+    if (len != 64u) {
+        return false;
+    }
+    for (size_t i = 0u; i < 64u; i++) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= '0' && c <= '9') ||
+                  (c >= 'a' && c <= 'f') ||
+                  (c >= 'A' && c <= 'F');
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void k93_desk_host_profile_clamp(K93DeskHostProfile *profile) {
+    if (!profile) {
+        return;
+    }
+
+    profile->id[K93_DESK_HOST_ID_MAX - 1u] = '\0';
+    profile->name[K93_DESK_HOST_NAME_MAX - 1u] = '\0';
+    profile->address[K93_DESK_HOST_ADDR_MAX - 1u] = '\0';
+    profile->mac_address[K93_DESK_HOST_MAC_MAX - 1u] = '\0';
+    profile->username[K93_DESK_HOST_USER_MAX - 1u] = '\0';
+    profile->domain[K93_DESK_HOST_DOMAIN_MAX - 1u] = '\0';
+    profile->credential_key[K93_DESK_HOST_CRED_MAX - 1u] = '\0';
+    profile->relay_host[K93_DESK_HOST_RELAY_MAX - 1u] = '\0';
+    profile->cert_fingerprint_sha256[K93_DESK_CERT_FP_HEX_MAX - 1u] = '\0';
+
+    if ((int)profile->preset < 0 || profile->preset >= K93_DESK_PRESET_COUNT) {
+        profile->preset = K93_DESK_PRESET_K93BEAM_LAN;
+    }
+    if ((int)profile->protocol < 0 || profile->protocol >= K93_DESK_PROTO_COUNT) {
+        profile->protocol = k93_desk_preset_protocol(profile->preset);
+    }
+
+    if (profile->width == 0u) {
+        profile->width = K93_DESK_DEFAULT_WIDTH;
+    } else if (profile->width < K93_DESK_MIN_FRAME_WIDTH) {
+        profile->width = K93_DESK_MIN_FRAME_WIDTH;
+    } else if (profile->width > K93_DESK_MAX_FRAME_WIDTH) {
+        profile->width = K93_DESK_MAX_FRAME_WIDTH;
+    }
+
+    if (profile->height == 0u) {
+        profile->height = K93_DESK_DEFAULT_HEIGHT;
+    } else if (profile->height < K93_DESK_MIN_FRAME_HEIGHT) {
+        profile->height = K93_DESK_MIN_FRAME_HEIGHT;
+    } else if (profile->height > K93_DESK_MAX_FRAME_HEIGHT) {
+        profile->height = K93_DESK_MAX_FRAME_HEIGHT;
+    }
+
+    profile->fps = (profile->fps >= 45u) ? (uint8_t)K93_DESK_MAX_FPS : (uint8_t)K93_DESK_DEFAULT_FPS;
+
+    if (profile->bitrate_kbps == 0u) {
+        profile->bitrate_kbps = K93_DESK_DEFAULT_BITRATE_KBPS;
+    } else if (profile->bitrate_kbps < K93_DESK_MIN_BITRATE_KBPS) {
+        profile->bitrate_kbps = K93_DESK_MIN_BITRATE_KBPS;
+    } else if (profile->bitrate_kbps > K93_DESK_MAX_BITRATE_KBPS) {
+        profile->bitrate_kbps = K93_DESK_MAX_BITRATE_KBPS;
+    }
+
+    if (profile->idle_fps == 0u) {
+        profile->idle_fps = (uint8_t)K93_DESK_DEFAULT_IDLE_FPS;
+    } else if (profile->idle_fps > 15u) {
+        profile->idle_fps = 15u;
+    }
+
+    if (profile->port == 0u) {
+        if (k93_desk_preset_protocol(profile->preset) == profile->protocol) {
+            profile->port = k93_desk_preset_default_port(profile->preset);
+        } else {
+            profile->port = k93_desk_protocol_default_port(profile->protocol);
+        }
+    }
+
+    if (profile->protocol == K93_DESK_PROTO_RUSTDESK &&
+        profile->relay_host[0] != '\0' &&
+        profile->relay_port == 0u) {
+        profile->relay_port = K93_DESK_PORT_RUSTDESK_HBBS;
+    }
+}
+
+void k93_desk_global_settings_clamp(K93DeskGlobalSettings *settings) {
+    if (!settings) {
+        return;
+    }
+
+    if (settings->default_width == 0u) {
+        settings->default_width = K93_DESK_DEFAULT_WIDTH;
+    } else if (settings->default_width < K93_DESK_MIN_FRAME_WIDTH) {
+        settings->default_width = K93_DESK_MIN_FRAME_WIDTH;
+    } else if (settings->default_width > K93_DESK_MAX_FRAME_WIDTH) {
+        settings->default_width = K93_DESK_MAX_FRAME_WIDTH;
+    }
+
+    if (settings->default_height == 0u) {
+        settings->default_height = K93_DESK_DEFAULT_HEIGHT;
+    } else if (settings->default_height < K93_DESK_MIN_FRAME_HEIGHT) {
+        settings->default_height = K93_DESK_MIN_FRAME_HEIGHT;
+    } else if (settings->default_height > K93_DESK_MAX_FRAME_HEIGHT) {
+        settings->default_height = K93_DESK_MAX_FRAME_HEIGHT;
+    }
+
+    settings->default_fps = (settings->default_fps >= 45u)
+        ? (uint8_t)K93_DESK_MAX_FPS
+        : (uint8_t)K93_DESK_DEFAULT_FPS;
+
+    if (settings->default_bitrate_kbps == 0u) {
+        settings->default_bitrate_kbps = K93_DESK_DEFAULT_BITRATE_KBPS;
+    } else if (settings->default_bitrate_kbps < K93_DESK_MIN_BITRATE_KBPS) {
+        settings->default_bitrate_kbps = K93_DESK_MIN_BITRATE_KBPS;
+    } else if (settings->default_bitrate_kbps > K93_DESK_MAX_BITRATE_KBPS) {
+        settings->default_bitrate_kbps = K93_DESK_MAX_BITRATE_KBPS;
+    }
+}
+
+int k93_desk_host_profile_validate(const K93DeskHostProfile *profile,
+                                   char *err_buf,
+                                   size_t err_cap) {
+    if (!profile) {
+        k93_desk_set_err(err_buf, err_cap, "profile pointer is NULL");
+        return -1;
+    }
+    if (!k93_desk_str_has_visible_chars(profile->name)) {
+        k93_desk_set_err(err_buf, err_cap, "host name is required");
+        return -1;
+    }
+    if ((int)profile->protocol < 0 || profile->protocol >= K93_DESK_PROTO_COUNT) {
+        k93_desk_set_err(err_buf, err_cap, "invalid protocol kind");
+        return -1;
+    }
+    if ((int)profile->preset < 0 || profile->preset >= K93_DESK_PRESET_COUNT) {
+        k93_desk_set_err(err_buf, err_cap, "invalid host preset");
+        return -1;
+    }
+
+    if (!profile->wired_usb_loopback) {
+        if (!k93_desk_str_is_valid_host_token(profile->address)) {
+            k93_desk_set_err(err_buf, err_cap, "valid host IP, hostname, or peer ID is required");
+            return -1;
+        }
+    } else if (profile->address[0] != '\0' && !k93_desk_str_is_valid_host_token(profile->address)) {
+        k93_desk_set_err(err_buf, err_cap, "host address contains invalid whitespace or control characters");
+        return -1;
+    }
+
+    if (profile->relay_host[0] != '\0' && !k93_desk_str_is_valid_host_token(profile->relay_host)) {
+        k93_desk_set_err(err_buf, err_cap, "relay host contains invalid characters");
+        return -1;
+    }
+
+    if (profile->mac_address[0] != '\0') {
+        uint8_t mac[K93_DESK_WOL_MAC_LEN];
+        if (k93_desk_wol_parse_mac(profile->mac_address, mac) != 0) {
+            k93_desk_set_err(err_buf, err_cap, "invalid Wake-on-LAN MAC address");
+            return -1;
+        }
+    }
+
+    if (profile->cert_fingerprint_sha256[0] != '\0' &&
+        !k93_desk_is_hex_sha256(profile->cert_fingerprint_sha256)) {
+        k93_desk_set_err(err_buf, err_cap, "TLS certificate SHA-256 fingerprint must be 64 hex chars");
+        return -1;
+    }
+
+    return 0;
+}
+
+void k93_desk_host_store_init(K93DeskHostStore *store) {
+    if (!store) {
+        return;
+    }
+    k93_desk_secure_zero(store, sizeof(*store));
+    k93_desk_global_settings_init_defaults(&store->settings);
+    store->next_id_seq = 1u;
+}
+
+void k93_desk_host_store_clear(K93DeskHostStore *store) {
+    if (!store) {
+        return;
+    }
+    k93_desk_secure_zero(store->hosts, sizeof(store->hosts));
+    store->host_count = 0u;
+    store->next_id_seq = 1u;
+}
+
+int k93_desk_host_store_seed_defaults(K93DeskHostStore *store) {
+    if (!store) {
+        return -1;
+    }
+    if (store->host_count > 0u) {
+        return 0;
+    }
+
+    static const struct {
+        K93DeskHostPreset preset;
+        const char       *name;
+        const char       *address;
+        uint16_t          vnc_companion;
+        bool              favorite;
+    } seeds[] = {
+        { K93_DESK_PRESET_K93BEAM_LAN,          "Workstation K93Beam",  "192.168.1.10", 0u,    true  },
+        { K93_DESK_PRESET_VIBEPOLLO,            "Gaming Rig Vibepollo", "192.168.1.20", 5900u, true  },
+        { K93_DESK_PRESET_WINDOWS_RDP,          "Windows 11 Desktop",   "192.168.1.30", 0u,    false },
+        { K93_DESK_PRESET_WAYVNC,               "Linux Wayland 4:4:4",  "192.168.1.40", 0u,    false },
+        { K93_DESK_PRESET_SUBNETDESK,           "RustDesk LAN Peer",    "192.168.1.50", 0u,    false },
+        { K93_DESK_PRESET_FOUNDATION_SUNSHINE,  "USB Wired iPad Desk",  "127.0.0.1",    5900u, false }
+    };
+
+    for (size_t i = 0u; i < sizeof(seeds) / sizeof(seeds[0]); i++) {
+        K93DeskHostProfile p;
+        k93_desk_host_profile_init_preset(&p, seeds[i].preset);
+        k93_desk_copy_str(p.name, sizeof(p.name), seeds[i].name);
+        k93_desk_copy_str(p.address, sizeof(p.address), seeds[i].address);
+        p.vnc_companion_port = seeds[i].vnc_companion;
+        p.is_favorite = seeds[i].favorite;
+        if (k93_desk_host_store_upsert(store, &p, NULL, 0u) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+const K93DeskHostProfile *k93_desk_host_store_find(const K93DeskHostStore *store,
+                                                   const char *id) {
+    if (!store || !id || id[0] == '\0') {
+        return NULL;
+    }
+    for (size_t i = 0u; i < store->host_count; i++) {
+        if (strcmp(store->hosts[i].id, id) == 0) {
+            return &store->hosts[i];
+        }
+    }
+    return NULL;
+}
+
+int k93_desk_host_store_get(const K93DeskHostStore *store,
+                            size_t index,
+                            K93DeskHostProfile *out_profile) {
+    if (!store || !out_profile || index >= store->host_count) {
+        return -1;
+    }
+    *out_profile = store->hosts[index];
+    return 0;
+}
+
+size_t k93_desk_host_store_count(const K93DeskHostStore *store) {
+    return store ? store->host_count : 0u;
+}
+
+int k93_desk_host_store_upsert(K93DeskHostStore *store,
+                               const K93DeskHostProfile *profile,
+                               char *out_id,
+                               size_t out_id_cap) {
+    if (!store || !profile) {
+        return -1;
+    }
+
+    K93DeskHostProfile copy = *profile;
+    k93_desk_host_profile_clamp(&copy);
+    if (k93_desk_host_profile_validate(&copy, NULL, 0u) != 0) {
+        k93_desk_secure_zero(&copy, sizeof(copy));
+        return -1;
+    }
+
+    if (copy.mac_address[0] != '\0') {
+        uint8_t mac[K93_DESK_WOL_MAC_LEN];
+        if (k93_desk_wol_parse_mac(copy.mac_address, mac) == 0) {
+            (void)k93_desk_wol_format_mac(mac, copy.mac_address, sizeof(copy.mac_address));
+        }
+    }
+
+    /* Update existing entry if ID matches */
+    if (copy.id[0] != '\0') {
+        for (size_t i = 0u; i < store->host_count; i++) {
+            if (strcmp(store->hosts[i].id, copy.id) == 0) {
+                store->hosts[i] = copy;
+                if (out_id && out_id_cap > 0u) {
+                    k93_desk_copy_str(out_id, out_id_cap, copy.id);
+                }
+                k93_desk_secure_zero(&copy, sizeof(copy));
+                return 0;
+            }
+        }
+    }
+
+    if (store->host_count >= K93_DESK_MAX_HOSTS) {
+        k93_desk_secure_zero(&copy, sizeof(copy));
+        return -1;
+    }
+
+    if (copy.id[0] == '\0') {
+        if (store->next_id_seq == 0u) {
+            store->next_id_seq = 1u;
+        }
+        for (uint32_t tries = 0u; tries < 256u; tries++) {
+            uint32_t seq = store->next_id_seq++;
+            char candidate[K93_DESK_HOST_ID_MAX];
+            (void)snprintf(candidate, sizeof(candidate), "host-%lu", (unsigned long)seq);
+            if (k93_desk_host_store_find(store, candidate) == NULL) {
+                k93_desk_copy_str(copy.id, sizeof(copy.id), candidate);
+                break;
+            }
+        }
+        if (copy.id[0] == '\0') {
+            k93_desk_secure_zero(&copy, sizeof(copy));
+            return -1;
+        }
+    }
+
+    store->hosts[store->host_count++] = copy;
+    if (out_id && out_id_cap > 0u) {
+        k93_desk_copy_str(out_id, out_id_cap, copy.id);
+    }
+    k93_desk_secure_zero(&copy, sizeof(copy));
+    return 0;
+}
+
+int k93_desk_host_store_remove(K93DeskHostStore *store, const char *id) {
+    if (!store || !id || id[0] == '\0') {
+        return -1;
+    }
+    for (size_t i = 0u; i < store->host_count; i++) {
+        if (strcmp(store->hosts[i].id, id) == 0) {
+            size_t tail = store->host_count - i - 1u;
+            if (tail > 0u) {
+                memmove(&store->hosts[i],
+                        &store->hosts[i + 1u],
+                        tail * sizeof(K93DeskHostProfile));
+            }
+            store->host_count--;
+            k93_desk_secure_zero(&store->hosts[store->host_count], sizeof(K93DeskHostProfile));
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int k93_desk_host_store_mark_connected(K93DeskHostStore *store,
+                                       const char *id,
+                                       int64_t unix_ts) {
+    if (!store || !id || id[0] == '\0') {
+        return -1;
+    }
+    for (size_t i = 0u; i < store->host_count; i++) {
+        if (strcmp(store->hosts[i].id, id) == 0) {
+            store->hosts[i].last_connected_ts = unix_ts;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* =========================================================================
+ * JSON Serialization / Deserialization via K93JSON (yyjson)
+ * ========================================================================= */
+
+static bool k93_desk_serialize_host(yyjson_mut_doc *doc,
+                                    yyjson_mut_val *arr,
+                                    const K93DeskHostProfile *h) {
+    yyjson_mut_val *obj = yyjson_mut_obj(doc);
+    if (!obj) {
+        return false;
+    }
+
+    bool ok = true;
+    ok = ok && yyjson_mut_obj_add_str(doc, obj, "id", h->id);
+    ok = ok && yyjson_mut_obj_add_str(doc, obj, "name", h->name);
+    ok = ok && yyjson_mut_obj_add_str(doc, obj, "address", h->address);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "port", (uint64_t)h->port);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "protocol", (uint64_t)h->protocol);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "preset", (uint64_t)h->preset);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "width", (uint64_t)h->width);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "height", (uint64_t)h->height);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "fps", (uint64_t)h->fps);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "bitrate_kbps", (uint64_t)h->bitrate_kbps);
+    ok = ok && yyjson_mut_obj_add_bool(doc, obj, "wired_usb_loopback", h->wired_usb_loopback);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "usb_loopback_port", (uint64_t)h->usb_loopback_port);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "vnc_companion_port", (uint64_t)h->vnc_companion_port);
+    ok = ok && yyjson_mut_obj_add_str(doc, obj, "mac_address", h->mac_address);
+    ok = ok && yyjson_mut_obj_add_str(doc, obj, "username", h->username);
+    ok = ok && yyjson_mut_obj_add_str(doc, obj, "domain", h->domain);
+    ok = ok && yyjson_mut_obj_add_str(doc, obj, "credential_key", h->credential_key);
+    ok = ok && yyjson_mut_obj_add_str(doc, obj, "relay_host", h->relay_host);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "relay_port", (uint64_t)h->relay_port);
+    ok = ok && yyjson_mut_obj_add_str(doc, obj, "cert_fingerprint_sha256", h->cert_fingerprint_sha256);
+    ok = ok && yyjson_mut_obj_add_bool(doc, obj, "tls_enabled", h->tls_enabled);
+    ok = ok && yyjson_mut_obj_add_bool(doc, obj, "tls_allow_tofu", h->tls_allow_tofu);
+    ok = ok && yyjson_mut_obj_add_bool(doc, obj, "audio_enabled", h->audio_enabled);
+    ok = ok && yyjson_mut_obj_add_bool(doc, obj, "adaptive_idle_dropper", h->adaptive_idle_dropper);
+    ok = ok && yyjson_mut_obj_add_bool(doc, obj, "still_444_refinement", h->still_444_refinement);
+    ok = ok && yyjson_mut_obj_add_uint(doc, obj, "idle_fps", (uint64_t)h->idle_fps);
+    ok = ok && yyjson_mut_obj_add_sint(doc, obj, "last_connected_ts", h->last_connected_ts);
+    ok = ok && yyjson_mut_obj_add_bool(doc, obj, "is_favorite", h->is_favorite);
+
+    if (!ok) {
+        return false;
+    }
+    return yyjson_mut_arr_append(arr, obj);
+}
+
+char *k93_desk_host_store_to_json(const K93DeskHostStore *store, size_t *out_len) {
+    if (out_len) {
+        *out_len = 0u;
+    }
+    if (!store || store->host_count > K93_DESK_MAX_HOSTS) {
+        return NULL;
+    }
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        return NULL;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    if (!root) {
+        yyjson_mut_doc_free(doc);
+        return NULL;
+    }
+    yyjson_mut_doc_set_root(doc, root);
+
+    bool ok = true;
+    ok = ok && yyjson_mut_obj_add_uint(doc, root, "schema_version", (uint64_t)K93_DESK_STORE_SCHEMA_VERSION);
+    ok = ok && yyjson_mut_obj_add_uint(doc, root, "next_id_seq", (uint64_t)store->next_id_seq);
+
+    yyjson_mut_val *settings_obj = yyjson_mut_obj(doc);
+    yyjson_mut_val *proto_arr = yyjson_mut_arr(doc);
+    if (!settings_obj || !proto_arr) {
+        yyjson_mut_doc_free(doc);
+        return NULL;
+    }
+    ok = ok && yyjson_mut_obj_add_uint(doc, settings_obj, "default_width", (uint64_t)store->settings.default_width);
+    ok = ok && yyjson_mut_obj_add_uint(doc, settings_obj, "default_height", (uint64_t)store->settings.default_height);
+    ok = ok && yyjson_mut_obj_add_uint(doc, settings_obj, "default_fps", (uint64_t)store->settings.default_fps);
+    ok = ok && yyjson_mut_obj_add_uint(doc, settings_obj, "default_bitrate_kbps", (uint64_t)store->settings.default_bitrate_kbps);
+    ok = ok && yyjson_mut_obj_add_bool(doc, settings_obj, "wired_usb_mode", store->settings.wired_usb_mode);
+    ok = ok && yyjson_mut_obj_add_bool(doc, settings_obj, "adaptive_idle_dropper", store->settings.adaptive_idle_dropper);
+    ok = ok && yyjson_mut_obj_add_bool(doc, settings_obj, "still_444_enabled", store->settings.still_444_enabled);
+    ok = ok && yyjson_mut_obj_add_bool(doc, settings_obj, "tls_tofu_enabled", store->settings.tls_tofu_enabled);
+    ok = ok && yyjson_mut_obj_add_bool(doc, settings_obj, "trackpad_mode_default", store->settings.trackpad_mode_default);
+    ok = ok && yyjson_mut_obj_add_bool(doc, settings_obj, "kiosk_fullscreen_default", store->settings.kiosk_fullscreen_default);
+    for (int i = 0; i < (int)K93_DESK_PROTO_COUNT; i++) {
+        ok = ok && yyjson_mut_arr_add_bool(doc, proto_arr, store->settings.protocol_enabled[i]);
+    }
+    ok = ok && yyjson_mut_obj_add_val(doc, settings_obj, "protocol_enabled", proto_arr);
+    ok = ok && yyjson_mut_obj_add_val(doc, root, "settings", settings_obj);
+
+    yyjson_mut_val *hosts_arr = yyjson_mut_arr(doc);
+    if (!hosts_arr) {
+        yyjson_mut_doc_free(doc);
+        return NULL;
+    }
+    for (size_t i = 0u; i < store->host_count; i++) {
+        ok = ok && k93_desk_serialize_host(doc, hosts_arr, &store->hosts[i]);
+    }
+    ok = ok && yyjson_mut_obj_add_val(doc, root, "hosts", hosts_arr);
+
+    if (!ok) {
+        yyjson_mut_doc_free(doc);
+        return NULL;
+    }
+
+    size_t len = 0u;
+    char *json = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, &len);
+    yyjson_mut_doc_free(doc);
+    if (json && out_len) {
+        *out_len = len;
+    }
+    return json;
+}
+
+static uint16_t k93_desk_clamp_u16(int64_t val, uint16_t fallback) {
+    if (val < 0 || val > 65535) {
+        return fallback;
+    }
+    return (uint16_t)val;
+}
+
+static uint32_t k93_desk_clamp_u32(int64_t val, uint32_t fallback) {
+    if (val < 0 || val > (int64_t)UINT32_MAX) {
+        return fallback;
+    }
+    return (uint32_t)val;
+}
+
+static uint8_t k93_desk_clamp_u8(int64_t val, uint8_t fallback) {
+    if (val < 0 || val > 255) {
+        return fallback;
+    }
+    return (uint8_t)val;
+}
+
+int k93_desk_host_store_from_json(K93DeskHostStore *store,
+                                  const char *json,
+                                  size_t len) {
+    if (!store || !json || len == 0u || len > K93_DESK_STORE_MAX_FILE_BYTES) {
+        return -1;
+    }
+
+    yyjson_doc *doc = k93_json_parse(json, len);
+    if (!doc) {
+        return -1;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return -1;
+    }
+
+    K93DeskHostStore *tmp = (K93DeskHostStore *)calloc(1u, sizeof(K93DeskHostStore));
+    if (!tmp) {
+        yyjson_doc_free(doc);
+        return -1;
+    }
+    k93_desk_host_store_init(tmp);
+
+    int64_t seq_val = k93_json_get_i64(root, "next_id_seq", 1);
+    tmp->next_id_seq = (seq_val > 0 && seq_val <= (int64_t)UINT32_MAX) ? (uint32_t)seq_val : 1u;
+
+    yyjson_val *sobj = yyjson_obj_get(root, "settings");
+    if (sobj && yyjson_is_obj(sobj)) {
+        tmp->settings.default_width = k93_desk_clamp_u16(
+            k93_json_get_i64(sobj, "default_width", (int64_t)K93_DESK_DEFAULT_WIDTH),
+            K93_DESK_DEFAULT_WIDTH);
+        tmp->settings.default_height = k93_desk_clamp_u16(
+            k93_json_get_i64(sobj, "default_height", (int64_t)K93_DESK_DEFAULT_HEIGHT),
+            K93_DESK_DEFAULT_HEIGHT);
+        tmp->settings.default_fps = k93_desk_clamp_u8(
+            k93_json_get_i64(sobj, "default_fps", (int64_t)K93_DESK_DEFAULT_FPS),
+            (uint8_t)K93_DESK_DEFAULT_FPS);
+        tmp->settings.default_bitrate_kbps = k93_desk_clamp_u32(
+            k93_json_get_i64(sobj, "default_bitrate_kbps", (int64_t)K93_DESK_DEFAULT_BITRATE_KBPS),
+            K93_DESK_DEFAULT_BITRATE_KBPS);
+        tmp->settings.wired_usb_mode = k93_json_get_bool(sobj, "wired_usb_mode", false);
+        tmp->settings.adaptive_idle_dropper = k93_json_get_bool(sobj, "adaptive_idle_dropper", true);
+        tmp->settings.still_444_enabled = k93_json_get_bool(sobj, "still_444_enabled", true);
+        tmp->settings.tls_tofu_enabled = k93_json_get_bool(sobj, "tls_tofu_enabled", true);
+        tmp->settings.trackpad_mode_default = k93_json_get_bool(sobj, "trackpad_mode_default", false);
+        tmp->settings.kiosk_fullscreen_default = k93_json_get_bool(sobj, "kiosk_fullscreen_default", false);
+
+        yyjson_val *parr = yyjson_obj_get(sobj, "protocol_enabled");
+        if (parr && yyjson_is_arr(parr)) {
+            size_t idx = 0u;
+            size_t max_n = 0u;
+            yyjson_val *elem = NULL;
+            yyjson_arr_foreach(parr, idx, max_n, elem) {
+                if (idx >= (size_t)K93_DESK_PROTO_COUNT) {
+                    break;
+                }
+                if (yyjson_is_bool(elem)) {
+                    tmp->settings.protocol_enabled[idx] = yyjson_get_bool(elem);
+                }
+            }
+        }
+        k93_desk_global_settings_clamp(&tmp->settings);
+    }
+
+    yyjson_val *harr = yyjson_obj_get(root, "hosts");
+    if (harr) {
+        if (!yyjson_is_arr(harr)) {
+            k93_desk_secure_zero(tmp, sizeof(*tmp));
+            free(tmp);
+            yyjson_doc_free(doc);
+            return -1;
+        }
+        size_t idx = 0u;
+        size_t max_n = 0u;
+        yyjson_val *item = NULL;
+        yyjson_arr_foreach(harr, idx, max_n, item) {
+            if (tmp->host_count >= K93_DESK_MAX_HOSTS) {
+                break;
+            }
+            if (!yyjson_is_obj(item)) {
+                continue;
+            }
+            int64_t preset_i = k93_json_get_i64(item, "preset", (int64_t)K93_DESK_PRESET_K93BEAM_LAN);
+            K93DeskHostPreset preset = (preset_i >= 0 && preset_i < (int64_t)K93_DESK_PRESET_COUNT)
+                ? (K93DeskHostPreset)preset_i
+                : K93_DESK_PRESET_K93BEAM_LAN;
+
+            K93DeskHostProfile p;
+            k93_desk_host_profile_init_preset(&p, preset);
+
+            k93_desk_copy_str(p.id, sizeof(p.id), k93_json_get_str(item, "id", ""));
+            k93_desk_copy_str(p.name, sizeof(p.name), k93_json_get_str(item, "name", ""));
+            k93_desk_copy_str(p.address, sizeof(p.address), k93_json_get_str(item, "address", ""));
+            p.port = k93_desk_clamp_u16(k93_json_get_i64(item, "port", (int64_t)p.port), p.port);
+
+            int64_t proto_i = k93_json_get_i64(item, "protocol", (int64_t)p.protocol);
+            if (proto_i >= 0 && proto_i < (int64_t)K93_DESK_PROTO_COUNT) {
+                p.protocol = (K93DeskProtocolKind)proto_i;
+            }
+
+            p.width = k93_desk_clamp_u16(k93_json_get_i64(item, "width", (int64_t)p.width), p.width);
+            p.height = k93_desk_clamp_u16(k93_json_get_i64(item, "height", (int64_t)p.height), p.height);
+            p.fps = k93_desk_clamp_u8(k93_json_get_i64(item, "fps", (int64_t)p.fps), p.fps);
+            p.bitrate_kbps = k93_desk_clamp_u32(
+                k93_json_get_i64(item, "bitrate_kbps", (int64_t)p.bitrate_kbps),
+                p.bitrate_kbps);
+            p.wired_usb_loopback = k93_json_get_bool(item, "wired_usb_loopback", p.wired_usb_loopback);
+            p.usb_loopback_port = k93_desk_clamp_u16(
+                k93_json_get_i64(item, "usb_loopback_port", (int64_t)p.usb_loopback_port),
+                p.usb_loopback_port);
+            p.vnc_companion_port = k93_desk_clamp_u16(
+                k93_json_get_i64(item, "vnc_companion_port", (int64_t)p.vnc_companion_port),
+                p.vnc_companion_port);
+            k93_desk_copy_str(p.mac_address, sizeof(p.mac_address), k93_json_get_str(item, "mac_address", ""));
+            k93_desk_copy_str(p.username, sizeof(p.username), k93_json_get_str(item, "username", ""));
+            k93_desk_copy_str(p.domain, sizeof(p.domain), k93_json_get_str(item, "domain", ""));
+            k93_desk_copy_str(p.credential_key, sizeof(p.credential_key), k93_json_get_str(item, "credential_key", ""));
+            k93_desk_copy_str(p.relay_host, sizeof(p.relay_host), k93_json_get_str(item, "relay_host", ""));
+            p.relay_port = k93_desk_clamp_u16(
+                k93_json_get_i64(item, "relay_port", (int64_t)p.relay_port),
+                p.relay_port);
+            k93_desk_copy_str(p.cert_fingerprint_sha256,
+                              sizeof(p.cert_fingerprint_sha256),
+                              k93_json_get_str(item, "cert_fingerprint_sha256", ""));
+            p.tls_enabled = k93_json_get_bool(item, "tls_enabled", p.tls_enabled);
+            p.tls_allow_tofu = k93_json_get_bool(item, "tls_allow_tofu", p.tls_allow_tofu);
+            p.audio_enabled = k93_json_get_bool(item, "audio_enabled", p.audio_enabled);
+            p.adaptive_idle_dropper = k93_json_get_bool(item, "adaptive_idle_dropper", p.adaptive_idle_dropper);
+            p.still_444_refinement = k93_json_get_bool(item, "still_444_refinement", p.still_444_refinement);
+            p.idle_fps = k93_desk_clamp_u8(k93_json_get_i64(item, "idle_fps", (int64_t)p.idle_fps), p.idle_fps);
+            p.last_connected_ts = k93_json_get_i64(item, "last_connected_ts", 0);
+            p.is_favorite = k93_json_get_bool(item, "is_favorite", false);
+
+            (void)k93_desk_host_store_upsert(tmp, &p, NULL, 0u);
+            k93_desk_secure_zero(&p, sizeof(p));
+        }
+    }
+
+    yyjson_doc_free(doc);
+    k93_desk_secure_zero(store, sizeof(*store));
+    *store = *tmp;
+    k93_desk_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
+    return 0;
+}
+
+int k93_desk_host_store_save_file(const K93DeskHostStore *store, const char *path) {
+    if (!store || !path || path[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+
+    size_t len = 0u;
+    char *json = k93_desk_host_store_to_json(store, &len);
+    if (!json) {
+        return -1;
+    }
+
+    int rc = k93_atomic_write_file(path, json, len);
+    int saved_errno = errno;
+    k93_desk_secure_zero(json, len);
+    free(json);
+    errno = saved_errno;
+    return rc;
+}
+
+int k93_desk_host_store_load_file(K93DeskHostStore *store, const char *path) {
+    if (!store || !path || path[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            k93_desk_host_store_init(store);
+            return 1;
+        }
+        return -1;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)K93_DESK_STORE_MAX_FILE_BYTES) {
+        (void)close(fd);
+        errno = EFBIG;
+        return -1;
+    }
+
+    size_t file_size = (size_t)st.st_size;
+    char *buf = (char *)malloc(file_size + 1u);
+    if (!buf) {
+        (void)close(fd);
+        errno = ENOMEM;
+        return -1;
+    }
+
+    size_t total_read = 0u;
+    while (total_read < file_size) {
+        ssize_t n = read(fd, buf + total_read, file_size - total_read);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int saved = errno;
+            k93_desk_secure_zero(buf, file_size);
+            free(buf);
+            (void)close(fd);
+            errno = saved;
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        total_read += (size_t)n;
+    }
+    (void)close(fd);
+    buf[total_read] = '\0';
+
+    int rc = k93_desk_host_store_from_json(store, buf, total_read);
+    k93_desk_secure_zero(buf, file_size);
+    free(buf);
+    return rc;
+}

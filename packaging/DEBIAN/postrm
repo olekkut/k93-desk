@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export PATH
+
+if command -v uicache >/dev/null 2>&1; then
+    su mobile -c uicache || true
+fi
+
+exit 0
