@@ -1,9 +1,9 @@
-# K93Desk v1.0.0 - Universal Multi-Protocol Remote Desktop & Wireless Monitor Appliance
+# K93Desk v1.1.0 - Universal Multi-Protocol Remote Desktop & Wireless Monitor Appliance
 # Target: Apple iPad 2 (iPad2,4, armv7, iOS 8.4.1, 1024x768 1x IPS LCD)
 
 K93_APP_NAME         := K93Desk
 K93_APP_PKG          := org.olekkut.k93desk
-K93_APP_VERSION      := 1.0.0
+K93_APP_VERSION      := 1.1.0
 K93_KIT_DIR          ?= $(HOME)/work/k93-appliance-kit
 K93_DEB_OUT_DIR      := $(HOME)/k93a-out/k93-desk
 

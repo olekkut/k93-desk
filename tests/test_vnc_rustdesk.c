@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "miniz.h"
+#include "core/K93Crypto.h"
 #include "backends/vnc/K93VNCCore.h"
 #include "backends/rustdesk/K93RustDeskCore.h"
 
@@ -66,6 +67,12 @@ static void test_vnc_unit_and_adversarial(void) {
     k93_vnc_format_protocol_version(3, 8, banner);
     TEST_ASSERT(memcmp(banner, "RFB 003.008\n", 12u) == 0, "format RFB 3.8 banner");
 
+    /* macOS Screen Sharing RFB 003.889 parsing & RFB 003.008 response */
+    TEST_ASSERT(k93_vnc_parse_protocol_version((const uint8_t *)"RFB 003.889\n", &maj, &min) == 0 &&
+                maj == 3 && min == 889, "parse macOS RFB 3.889 banner");
+    k93_vnc_format_protocol_version(3, 889, banner);
+    TEST_ASSERT(memcmp(banner, "RFB 003.008\n", 12u) == 0, "format RFB 3.889 responds RFB 3.8");
+
     /* Bit-reversal quirk & FIPS 46-3 DES known test vector */
     TEST_ASSERT(k93_vnc_reverse_bits8(0x01u) == 0x80u && k93_vnc_reverse_bits8(0xB4u) == 0x2Du,
                 "RFB DES key bit reversal");
@@ -83,13 +90,25 @@ static void test_vnc_unit_and_adversarial(void) {
     k93_vnc_auth_response("other!", chal, r2);
     TEST_ASSERT(memcmp(r1, r2, 16u) != 0, "VNCAuth responses differ per password");
 
-    /* Pixel conversion */
+    /* Pixel conversion: macOS 32bpp BGRA/BGRX, big-endian XRGB, and 16bpp RGB565 */
     K93VNCPixelFormat pf = { 32u, 24u, 0u, 1u, 255u, 255u, 255u, 16u, 8u, 0u };
     uint8_t bgrx[4] = { 0x10u, 0x20u, 0x30u, 0x00u };
     uint8_t rgba[4] = { 0 };
     k93_vnc_convert_pixel_to_rgba(bgrx, &pf, rgba);
     TEST_ASSERT(rgba[0] == 0x30u && rgba[1] == 0x20u && rgba[2] == 0x10u && rgba[3] == 0xFFu,
-                "pixel format conversion exact");
+                "pixel format macOS 32bpp BGRA/BGRX conversion exact");
+
+    K93VNCPixelFormat pf_be = { 32u, 24u, 1u, 1u, 255u, 255u, 255u, 16u, 8u, 0u };
+    uint8_t be_xrgb[4] = { 0x00u, 0xAAu, 0xBBu, 0xCCu };
+    k93_vnc_convert_pixel_to_rgba(be_xrgb, &pf_be, rgba);
+    TEST_ASSERT(rgba[0] == 0xAAu && rgba[1] == 0xBBu && rgba[2] == 0xCCu && rgba[3] == 0xFFu,
+                "pixel format 32bpp big-endian XRGB conversion exact");
+
+    K93VNCPixelFormat pf_565 = { 16u, 16u, 0u, 1u, 31u, 63u, 31u, 11u, 5u, 0u };
+    uint8_t rgb565_red[2] = { 0x00u, 0xF8u }; /* R=31, G=0, B=0 */
+    k93_vnc_convert_pixel_to_rgba(rgb565_red, &pf_565, rgba);
+    TEST_ASSERT(rgba[0] == 0xFFu && rgba[1] == 0x00u && rgba[2] == 0x00u && rgba[3] == 0xFFu,
+                "pixel format 16bpp RGB565 conversion exact");
 
     /* Tight compact length + adversarial truncated */
     uint8_t tl1[1] = { 0x7Fu };
@@ -376,10 +395,694 @@ static void test_vnc_loopback_roundtrip(void) {
                 "mock VNC server verified DES auth + input + clipboard roundtrip");
 }
 
-/* Adversarial VNC loopback: 1x1 Zlib zip-bomb & 1.8 GB ServerCutText DoS rejection */
+/* =========================================================================
+ * Part 1B: macOS Screen Sharing (RFB 003.889 + Apple ARD Type 30 + Hextile)
+ * ========================================================================= */
+
+static void fill_prime_512(uint8_t p[64]) {
+    /* 2^512 - 569 (verified 512-bit prime) */
+    memset(p, 0xFF, 64u);
+    p[62] = 0xFDu;
+    p[63] = 0xC7u;
+}
+
+static void fill_prime_1024(uint8_t p[128]) {
+    /* 2^1024 - 105 (verified 1024-bit prime) */
+    memset(p, 0xFF, 128u);
+    p[127] = 0x97u;
+}
+
+static void test_vnc_ard_crypto_unit(void) {
+    /* Small modular exponentiation vectors */
+    const uint8_t b1[1] = { 2u };
+    const uint8_t e1[1] = { 10u };
+    const uint8_t m1[2] = { 0x03u, 0xE8u }; /* 1000 */
+    uint8_t out2[2] = { 0 };
+    TEST_ASSERT(k93_vnc_ard_modexp(b1, 1u, e1, 1u, m1, 2u, out2, 2u) == 0 &&
+                out2[0] == 0x00u && out2[1] == 0x18u,
+                "ARD modexp 2^10 mod 1000 == 24");
+
+    const uint8_t b2[1] = { 5u };
+    const uint8_t e2[1] = { 3u };
+    const uint8_t m2[1] = { 13u };
+    uint8_t out1[1] = { 0 };
+    TEST_ASSERT(k93_vnc_ard_modexp(b2, 1u, e2, 1u, m2, 1u, out1, 1u) == 0 &&
+                out1[0] == 8u,
+                "ARD modexp 5^3 mod 13 == 8");
+
+    const uint8_t b3[2] = { 0x00u, 0x02u };
+    const uint8_t e3[2] = { 0x00u, 0x10u }; /* 16 */
+    const uint8_t m3[2] = { 0xFFu, 0xFBu }; /* 65531 */
+    uint8_t out4[4] = { 0xAAu, 0xAAu, 0xAAu, 0xAAu };
+    TEST_ASSERT(k93_vnc_ard_modexp(b3, 2u, e3, 2u, m3, 2u, out4, 4u) == 0 &&
+                out4[0] == 0u && out4[1] == 0u && out4[2] == 0u && out4[3] == 5u,
+                "ARD modexp 2^16 mod 65531 == 5 with big-endian zero padding");
+
+    /* Invalid arguments rejected */
+    const uint8_t zero_mod[2] = { 0u, 0u };
+    TEST_ASSERT(k93_vnc_ard_modexp(b1, 1u, e1, 1u, zero_mod, 2u, out2, 2u) != 0,
+                "ARD modexp rejects zero modulus");
+    TEST_ASSERT(k93_vnc_ard_modexp(NULL, 1u, e1, 1u, m1, 2u, out2, 2u) != 0 &&
+                k93_vnc_ard_modexp(b1, 1u, e1, 1u, m1, 2u, out2, 0u) != 0,
+                "ARD modexp rejects NULL / zero out_len");
+
+    /* 512-bit (64-byte) & 1024-bit (128-byte) Diffie-Hellman key agreement */
+    uint8_t p64[64], priv_a64[64], priv_b64[64], pub_a64[64], pub_b64[64], sec_a64[64], sec_b64[64];
+    fill_prime_512(p64);
+    for (size_t i = 0; i < 64u; i++) {
+        priv_a64[i] = (uint8_t)((i * 7u + 19u) & 0xFFu);
+        priv_b64[i] = (uint8_t)((i * 13u + 41u) & 0xFFu);
+    }
+    priv_a64[0] = 0x3Au;
+    priv_b64[0] = 0x5Bu;
+    const uint8_t gen2[2] = { 0x00u, 0x02u };
+    TEST_ASSERT(k93_vnc_ard_modexp(gen2, 2u, priv_a64, 64u, p64, 64u, pub_a64, 64u) == 0 &&
+                k93_vnc_ard_modexp(gen2, 2u, priv_b64, 64u, p64, 64u, pub_b64, 64u) == 0 &&
+                k93_vnc_ard_modexp(pub_b64, 64u, priv_a64, 64u, p64, 64u, sec_a64, 64u) == 0 &&
+                k93_vnc_ard_modexp(pub_a64, 64u, priv_b64, 64u, p64, 64u, sec_b64, 64u) == 0 &&
+                memcmp(sec_a64, sec_b64, 64u) == 0,
+                "ARD 64-byte (512-bit) DH shared secret agreement exact");
+
+    uint8_t p128[128], priv_a[128], priv_b[128], pub_a[128], pub_b[128], sec_a[128], sec_b[128];
+    fill_prime_1024(p128);
+    for (size_t i = 0; i < 128u; i++) {
+        priv_a[i] = (uint8_t)((i * 11u + 23u) & 0xFFu);
+        priv_b[i] = (uint8_t)((i * 17u + 53u) & 0xFFu);
+    }
+    priv_a[0] = 0x2Cu;
+    priv_b[0] = 0x6Du;
+    TEST_ASSERT(k93_vnc_ard_modexp(gen2, 2u, priv_a, 128u, p128, 128u, pub_a, 128u) == 0 &&
+                k93_vnc_ard_modexp(gen2, 2u, priv_b, 128u, p128, 128u, pub_b, 128u) == 0 &&
+                k93_vnc_ard_modexp(pub_b, 128u, priv_a, 128u, p128, 128u, sec_a, 128u) == 0 &&
+                k93_vnc_ard_modexp(pub_a, 128u, priv_b, 128u, p128, 128u, sec_b, 128u) == 0 &&
+                memcmp(sec_a, sec_b, 128u) == 0,
+                "ARD 128-byte (1024-bit) DH shared secret agreement exact");
+
+    /* AES-128-ECB encrypt/decrypt exact vector + avalanche check */
+    const uint8_t aes_key[16] = {
+        0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x15u, 0x16u, 0x17u,
+        0x18u, 0x19u, 0x1Au, 0x1Bu, 0x1Cu, 0x1Du, 0x1Eu, 0x1Fu
+    };
+    const uint8_t aes_pt[16] = {
+        'K','9','3','D','e','s','k','A','R','D','B','l','o','c','k','!'
+    };
+    const uint8_t aes_exp[16] = {
+        0xF6u, 0x45u, 0xD3u, 0x95u, 0xF7u, 0x8Cu, 0x74u, 0xEDu,
+        0xA4u, 0x11u, 0xB7u, 0x00u, 0x75u, 0x4Fu, 0x22u, 0xFDu
+    };
+    uint8_t aes_ct[16] = { 0 }, aes_dec[16] = { 0 }, aes_ct2[16] = { 0 };
+    k93_vnc_aes128_ecb_encrypt_block(aes_key, aes_pt, aes_ct);
+    TEST_ASSERT(memcmp(aes_ct, aes_exp, 16u) == 0, "AES-128-ECB encrypt matches OpenSSL reference");
+    k93_vnc_aes128_ecb_decrypt_block(aes_key, aes_ct, aes_dec);
+    TEST_ASSERT(memcmp(aes_dec, aes_pt, 16u) == 0, "AES-128-ECB decrypt roundtrip exact");
+
+    uint8_t pt_flip[16];
+    memcpy(pt_flip, aes_pt, 16u);
+    pt_flip[0] ^= 0x01u;
+    k93_vnc_aes128_ecb_encrypt_block(aes_key, pt_flip, aes_ct2);
+    TEST_ASSERT(memcmp(aes_ct, aes_ct2, 16u) != 0, "AES-128-ECB ciphertext changes on 1-bit flip");
+
+    /* ARD 128-byte credential encryption + MD5(shared_secret) decryption check */
+    uint8_t ct128[128], pt128[128], md5_key[16];
+    TEST_ASSERT(k93_vnc_ard_encrypt_credentials(sec_a64, sizeof(sec_a64),
+                                                "testmac", "ard-pass-11", ct128) == 0,
+                "ARD encrypt_credentials returns 0");
+    k93_md5(sec_a64, sizeof(sec_a64), md5_key);
+    for (size_t blk = 0; blk < 128u; blk += 16u) {
+        k93_vnc_aes128_ecb_decrypt_block(md5_key, ct128 + blk, pt128 + blk);
+    }
+    TEST_ASSERT(memchr(pt128, '\0', 64u) != NULL && strcmp((const char *)pt128, "testmac") == 0,
+                "ARD decrypted username in bytes 0..63 exact");
+    TEST_ASSERT(memchr(pt128 + 64u, '\0', 64u) != NULL &&
+                strcmp((const char *)(pt128 + 64u), "ard-pass-11") == 0,
+                "ARD decrypted password in bytes 64..127 exact");
+
+    /* Overlong username/password (>63 chars) safely truncated + NUL-terminated */
+    char long_u[80], long_p[80];
+    memset(long_u, 'u', 79u); long_u[79] = '\0';
+    memset(long_p, 'p', 79u); long_p[79] = '\0';
+    TEST_ASSERT(k93_vnc_ard_encrypt_credentials(sec_a64, sizeof(sec_a64), long_u, long_p, ct128) == 0,
+                "ARD encrypt_credentials handles overlong strings safely");
+    for (size_t blk = 0; blk < 128u; blk += 16u) {
+        k93_vnc_aes128_ecb_decrypt_block(md5_key, ct128 + blk, pt128 + blk);
+    }
+    TEST_ASSERT(pt128[63] == '\0' && strlen((const char *)pt128) == 63u &&
+                pt128[127] == '\0' && strlen((const char *)(pt128 + 64u)) == 63u,
+                "ARD overlong username/password safely truncated to 63 chars + NUL");
+
+    /* ARD modexp edge cases: even modulus, mod==1, exp==0, base==0, base>=mod,
+     * leading zero bytes, out_len bounds, oversized key_len, and in-place aliasing */
+    {
+        const uint8_t b_3[1] = { 3u }, e_5[1] = { 5u }, m_4[1] = { 4u };
+        uint8_t r1[1] = { 0u };
+        TEST_ASSERT(k93_vnc_ard_modexp(b_3, 1u, e_5, 1u, m_4, 1u, r1, 1u) == K93_VNC_OK && r1[0] == 3u,
+                    "ARD modexp even modulus 3^5 mod 4 == 3");
+
+        const uint8_t b_7[1] = { 7u }, e_13[1] = { 13u }, m_100[1] = { 100u };
+        TEST_ASSERT(k93_vnc_ard_modexp(b_7, 1u, e_13, 1u, m_100, 1u, r1, 1u) == K93_VNC_OK && r1[0] == 7u,
+                    "ARD modexp even modulus 7^13 mod 100 == 7");
+
+        const uint8_t m_one[2] = { 0x00u, 0x01u };
+        const uint8_t e_zero[1] = { 0u };
+        const uint8_t b_zero[1] = { 0u };
+        uint8_t r2[2] = { 0xFFu, 0xFFu };
+        TEST_ASSERT(k93_vnc_ard_modexp(b2, 1u, e2, 1u, m_one, 2u, r2, 2u) == K93_VNC_OK &&
+                    r2[0] == 0u && r2[1] == 0u,
+                    "ARD modexp mod==1 returns 0");
+        TEST_ASSERT(k93_vnc_ard_modexp(b_zero, 1u, e_zero, 1u, m_one, 2u, r2, 2u) == K93_VNC_OK &&
+                    r2[0] == 0u && r2[1] == 0u,
+                    "ARD modexp 0^0 mod 1 == 0");
+        TEST_ASSERT(k93_vnc_ard_modexp(b2, 1u, e_zero, 1u, m2, 1u, r1, 1u) == K93_VNC_OK && r1[0] == 1u,
+                    "ARD modexp 5^0 mod 13 == 1");
+        TEST_ASSERT(k93_vnc_ard_modexp(b_zero, 1u, e_zero, 1u, m2, 1u, r1, 1u) == K93_VNC_OK && r1[0] == 1u,
+                    "ARD modexp 0^0 mod 13 == 1");
+        TEST_ASSERT(k93_vnc_ard_modexp(b_zero, 1u, e_5, 1u, m2, 1u, r1, 1u) == K93_VNC_OK && r1[0] == 0u,
+                    "ARD modexp 0^5 mod 13 == 0");
+
+        const uint8_t b_25[1] = { 25u }, e_2[1] = { 2u };
+        TEST_ASSERT(k93_vnc_ard_modexp(b_25, 1u, e_2, 1u, m2, 1u, r1, 1u) == K93_VNC_OK && r1[0] == 1u,
+                    "ARD modexp base>=mod: 25^2 mod 13 == 1");
+
+        const uint8_t b_lz[4] = { 0u, 0u, 0u, 5u };
+        const uint8_t m_lz[4] = { 0u, 0u, 0u, 13u };
+        TEST_ASSERT(k93_vnc_ard_modexp(b_lz, 4u, e2, 1u, m_lz, 4u, r2, 2u) == K93_VNC_OK &&
+                    r2[0] == 0u && r2[1] == 8u,
+                    "ARD modexp handles leading zero bytes in base & modulus");
+
+        /* out_len too small for result 0x0100 (256) */
+        const uint8_t b_16[1] = { 16u }, m_500[2] = { 0x01u, 0xF4u };
+        TEST_ASSERT(k93_vnc_ard_modexp(b_16, 1u, e_2, 1u, m_500, 2u, r1, 1u) == K93_VNC_ERR_BOUNDS,
+                    "ARD modexp rejects out_len too small for result");
+
+        /* Over-maximum modulus (> 512 bytes) rejected */
+        uint8_t huge_mod[513];
+        memset(huge_mod, 0xFFu, sizeof(huge_mod));
+        TEST_ASSERT(k93_vnc_ard_modexp(b2, 1u, e2, 1u, huge_mod, sizeof(huge_mod), r1, 1u) != K93_VNC_OK,
+                    "ARD modexp rejects modulus > 512 bytes");
+
+        /* In-place aliasing (out == base) */
+        uint8_t alias_buf[2] = { 0x00u, 0x05u };
+        TEST_ASSERT(k93_vnc_ard_modexp(alias_buf, 2u, e2, 1u, m2, 1u, alias_buf, 2u) == K93_VNC_OK &&
+                    alias_buf[0] == 0u && alias_buf[1] == 8u,
+                    "ARD modexp handles in-place aliasing out == base");
+    }
+
+    /* Pixel conversion safety: max==0 and shift>=32 must never divide by zero or UB */
+    {
+        K93VNCPixelFormat bad_pf;
+        memset(&bad_pf, 0, sizeof(bad_pf));
+        bad_pf.bits_per_pixel = 32u;
+        bad_pf.depth = 24u;
+        bad_pf.true_colour_flag = 1u;
+        bad_pf.red_max = 0u;
+        bad_pf.green_max = 0u;
+        bad_pf.blue_max = 0u;
+        bad_pf.red_shift = 40u;
+        bad_pf.green_shift = 32u;
+        bad_pf.blue_shift = 255u;
+        const uint8_t px4[4] = { 0xFFu, 0xAAu, 0x55u, 0x11u };
+        uint8_t rgba[4] = { 0xCCu, 0xCCu, 0xCCu, 0x00u };
+        k93_vnc_convert_pixel_to_rgba(px4, &bad_pf, rgba);
+        TEST_ASSERT(rgba[0] == 0u && rgba[1] == 0u && rgba[2] == 0u && rgba[3] == 0xFFu,
+                    "pixel conversion handles *_max==0 and shift>=32 safely");
+    }
+
+    /* Pre-connect interrupt preservation (cancellation before connect must abort immediately) */
+    {
+        K93VNCConfig cfg;
+        k93_vnc_config_init(&cfg);
+        snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+        cfg.port = 5900u;
+        cfg.timeout_ms = 500u;
+        K93VNCClient *cli = k93_vnc_client_create(&cfg);
+        TEST_ASSERT(cli != NULL, "pre-interrupt VNC client created");
+        if (cli) {
+            k93_vnc_interrupt(cli);
+            TEST_ASSERT(k93_vnc_connect(cli) == K93_VNC_ERR_CLOSED,
+                        "VNC k93_vnc_connect respects prior k93_vnc_interrupt immediately");
+            k93_vnc_client_destroy(cli);
+        }
+    }
+}
+
+static void encode_rgb_for_pf(uint8_t r, uint8_t g, uint8_t b,
+                              const K93VNCPixelFormat *pf,
+                              uint8_t out[4]) {
+    uint32_t rv = (pf->red_max == 255u) ? (uint32_t)r : ((uint32_t)r * pf->red_max / 255u);
+    uint32_t gv = (pf->green_max == 255u) ? (uint32_t)g : ((uint32_t)g * pf->green_max / 255u);
+    uint32_t bv = (pf->blue_max == 255u) ? (uint32_t)b : ((uint32_t)b * pf->blue_max / 255u);
+    uint32_t v = (rv << pf->red_shift) | (gv << pf->green_shift) | (bv << pf->blue_shift);
+    if (pf->big_endian_flag) {
+        out[0] = (uint8_t)((v >> 24) & 0xFFu);
+        out[1] = (uint8_t)((v >> 16) & 0xFFu);
+        out[2] = (uint8_t)((v >> 8) & 0xFFu);
+        out[3] = (uint8_t)(v & 0xFFu);
+    } else {
+        out[0] = (uint8_t)(v & 0xFFu);
+        out[1] = (uint8_t)((v >> 8) & 0xFFu);
+        out[2] = (uint8_t)((v >> 16) & 0xFFu);
+        out[3] = (uint8_t)((v >> 24) & 0xFFu);
+    }
+}
+
+typedef struct MockMacOSARDServer {
+    int  listen_fd;
+    char expected_user[64];
+    char expected_pass[64];
+    int  saw_rfb38;
+    int  saw_ard_selected;
+    int  auth_ok;
+    int  auth_rejected;
+    int  saw_set_pf;
+    int  saw_hextile_enc;
+    int  saw_fb_req;
+    char got_user[64];
+    char got_pass[64];
+} MockMacOSARDServer;
+
+static void *mock_macos_ard_server_thread(void *arg) {
+    MockMacOSARDServer *srv = (MockMacOSARDServer *)arg;
+    int cfd = accept(srv->listen_fd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    struct timeval tv = { 5, 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    uint8_t buf[512];
+
+    /* 1. Advertise macOS Screen Sharing RFB 003.889 banner */
+    (void)send(cfd, "RFB 003.889\n", 12u, 0);
+    if (read_exact_fd(cfd, buf, 12u) != 0) goto done;
+    if (memcmp(buf, "RFB 003.008\n", 12u) == 0) {
+        srv->saw_rfb38 = 1;
+    }
+
+    /* 2. Offer Apple security types including ARD (30) */
+    uint8_t sec_list[3] = { 2u, 35u, (uint8_t)K93_VNC_SEC_ARD };
+    (void)send(cfd, sec_list, sizeof(sec_list), 0);
+    if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+    if (buf[0] != (uint8_t)K93_VNC_SEC_ARD) goto done;
+    srv->saw_ard_selected = 1;
+
+    /* 3. Apple ARD Type 30 DH parameters: generator=2, key_length=128, prime[128], server_pub[128] */
+    uint8_t prime[128], srv_priv[128], srv_pub[128];
+    fill_prime_1024(prime);
+    for (size_t i = 0; i < 128u; i++) {
+        srv_priv[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+    }
+    srv_priv[0] = 0x41u;
+    const uint8_t gen_bytes[2] = { 0x00u, 0x02u };
+    if (k93_vnc_ard_modexp(gen_bytes, 2u, srv_priv, 128u, prime, 128u, srv_pub, 128u) != 0) {
+        goto done;
+    }
+
+    uint8_t dh_msg[4 + 128 + 128];
+    put_be16(dh_msg + 0, 2u);    /* generator */
+    put_be16(dh_msg + 2, 128u);  /* key_length */
+    memcpy(dh_msg + 4, prime, 128u);
+    memcpy(dh_msg + 132, srv_pub, 128u);
+    (void)send(cfd, dh_msg, sizeof(dh_msg), 0);
+
+    /* 4. Read client [encrypted_128_bytes | client_pub[128]] */
+    uint8_t cli_enc[128], cli_pub[128];
+    if (read_exact_fd(cfd, cli_enc, 128u) != 0) goto done;
+    if (read_exact_fd(cfd, cli_pub, 128u) != 0) goto done;
+
+    /* Compute shared = client_pub^srv_priv mod prime, aes_key = MD5(shared) */
+    uint8_t shared[128], aes_key[16], plain[128];
+    if (k93_vnc_ard_modexp(cli_pub, 128u, srv_priv, 128u, prime, 128u, shared, 128u) != 0) {
+        goto done;
+    }
+    k93_md5(shared, sizeof(shared), aes_key);
+    for (size_t blk = 0; blk < 128u; blk += 16u) {
+        k93_vnc_aes128_ecb_decrypt_block(aes_key, cli_enc + blk, plain + blk);
+    }
+
+    bool nul_ok = (memchr(plain, '\0', 64u) != NULL) && (memchr(plain + 64u, '\0', 64u) != NULL);
+    if (nul_ok) {
+        snprintf(srv->got_user, sizeof(srv->got_user), "%.63s", (const char *)plain);
+        snprintf(srv->got_pass, sizeof(srv->got_pass), "%.63s", (const char *)(plain + 64u));
+    }
+
+    if (!nul_ok ||
+        strcmp(srv->got_user, srv->expected_user) != 0 ||
+        strcmp(srv->got_pass, srv->expected_pass) != 0) {
+        srv->auth_rejected = 1;
+        const char *reason = "Invalid ARD credentials";
+        uint8_t fail_msg[8 + 32];
+        put_be32(fail_msg + 0, 1u);
+        put_be32(fail_msg + 4, (uint32_t)strlen(reason));
+        memcpy(fail_msg + 8, reason, strlen(reason));
+        (void)send(cfd, fail_msg, 8u + strlen(reason), 0);
+        goto done;
+    }
+
+    srv->auth_ok = 1;
+    uint8_t sec_ok[4] = { 0, 0, 0, 0 };
+    (void)send(cfd, sec_ok, 4u, 0);
+
+    /* 5. ClientInit (1B) -> ServerInit (64x48 macOS native 32bpp BGRA/BGRX) */
+    if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+    K93VNCPixelFormat active_pf = { 32u, 24u, 0u, 1u, 255u, 255u, 255u, 16u, 8u, 0u };
+    uint8_t sinit[40];
+    memset(sinit, 0, sizeof(sinit));
+    put_be16(sinit + 0, 64u);
+    put_be16(sinit + 2, 48u);
+    sinit[4] = active_pf.bits_per_pixel;
+    sinit[5] = active_pf.depth;
+    sinit[6] = active_pf.big_endian_flag;
+    sinit[7] = active_pf.true_colour_flag;
+    put_be16(sinit + 8, active_pf.red_max);
+    put_be16(sinit + 10, active_pf.green_max);
+    put_be16(sinit + 12, active_pf.blue_max);
+    sinit[14] = active_pf.red_shift;
+    sinit[15] = active_pf.green_shift;
+    sinit[16] = active_pf.blue_shift;
+    put_be32(sinit + 20, 11u);
+    memcpy(sinit + 24, "MockMacBook", 11u);
+    (void)send(cfd, sinit, 35u, 0);
+
+    /* 6. Drain SetPixelFormat, SetEncodings, and initial FBUpdateRequest */
+    for (int i = 0; i < 5; i++) {
+        if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+        if (buf[0] == K93_VNC_C2S_SET_PIXEL_FORMAT) {
+            if (read_exact_fd(cfd, buf, 19u) != 0) goto done;
+            active_pf.bits_per_pixel   = buf[3];
+            active_pf.depth            = buf[4];
+            active_pf.big_endian_flag  = buf[5];
+            active_pf.true_colour_flag = buf[6];
+            active_pf.red_max   = (uint16_t)(((uint16_t)buf[7] << 8) | buf[8]);
+            active_pf.green_max = (uint16_t)(((uint16_t)buf[9] << 8) | buf[10]);
+            active_pf.blue_max  = (uint16_t)(((uint16_t)buf[11] << 8) | buf[12]);
+            active_pf.red_shift   = buf[13];
+            active_pf.green_shift = buf[14];
+            active_pf.blue_shift  = buf[15];
+            srv->saw_set_pf = 1;
+        } else if (buf[0] == K93_VNC_C2S_SET_ENCODINGS) {
+            if (read_exact_fd(cfd, buf, 3u) != 0) goto done;
+            uint16_t nenc = (uint16_t)(((uint16_t)buf[1] << 8) | buf[2]);
+            if (nenc > 64u || read_exact_fd(cfd, buf, (size_t)nenc * 4u) != 0) goto done;
+            for (uint16_t e = 0u; e < nenc; e++) {
+                int32_t code = (int32_t)(((uint32_t)buf[e * 4u] << 24) |
+                                         ((uint32_t)buf[e * 4u + 1u] << 16) |
+                                         ((uint32_t)buf[e * 4u + 2u] << 8) |
+                                         (uint32_t)buf[e * 4u + 3u]);
+                if (code == K93_VNC_ENC_HEXTILE) {
+                    srv->saw_hextile_enc = 1;
+                }
+            }
+        } else if (buf[0] == K93_VNC_C2S_FB_UPDATE_REQUEST) {
+            if (read_exact_fd(cfd, buf, 9u) != 0) goto done;
+            srv->saw_fb_req = 1;
+            break;
+        }
+    }
+
+    /* 7. Send FramebufferUpdate with 3 rects:
+     *    Rect 1: Hextile (5) 32x32 at (0,0) testing all 5 Hextile subencoding flags
+     *    Rect 2: Hextile (5) partial edge tile 10x6 at (48,0)
+     *    Rect 3: Raw (0) 4x4 at (40,20)
+     */
+    {
+        uint8_t fbu[2048];
+        size_t p = 0u;
+        uint8_t px[4];
+
+        fbu[p++] = K93_VNC_S2C_FB_UPDATE;
+        fbu[p++] = 0u;
+        put_be16(fbu + p, 3u); p += 2u;
+
+        /* Rect 1: Hextile 32x32 at (0,0) -> 4 tiles (16x16 each) */
+        put_be16(fbu + p, 0u);  p += 2u;
+        put_be16(fbu + p, 0u);  p += 2u;
+        put_be16(fbu + p, 32u); p += 2u;
+        put_be16(fbu + p, 32u); p += 2u;
+        put_be32(fbu + p, (uint32_t)K93_VNC_ENC_HEXTILE); p += 4u;
+
+        /* Tile (0,0): BackgroundSpecified(0x02) | ForegroundSpecified(0x04) | AnySubrects(0x08) */
+        fbu[p++] = 0x02u | 0x04u | 0x08u;
+        encode_rgb_for_pf(0x10u, 0x80u, 0x90u, &active_pf, px); /* bg Teal */
+        memcpy(fbu + p, px, 4u); p += 4u;
+        encode_rgb_for_pf(0xF0u, 0x70u, 0x20u, &active_pf, px); /* fg Orange */
+        memcpy(fbu + p, px, 4u); p += 4u;
+        fbu[p++] = 1u; /* 1 subrect: x=2, y=3, w=4, h=5 */
+        fbu[p++] = (uint8_t)((2u << 4) | 3u);
+        fbu[p++] = (uint8_t)(((4u - 1u) << 4) | (5u - 1u));
+
+        /* Tile (1,0): AnySubrects(0x08) only -> persists Teal bg + Orange fg */
+        fbu[p++] = 0x08u;
+        fbu[p++] = 1u; /* 1 subrect: x=1, y=1, w=2, h=2 */
+        fbu[p++] = (uint8_t)((1u << 4) | 1u);
+        fbu[p++] = (uint8_t)(((2u - 1u) << 4) | (2u - 1u));
+
+        /* Tile (0,1): BackgroundSpecified(0x02) | AnySubrects(0x08) | SubrectsColoured(0x10) */
+        fbu[p++] = 0x02u | 0x08u | 0x10u;
+        encode_rgb_for_pf(0x12u, 0x23u, 0x45u, &active_pf, px); /* bg Navy */
+        memcpy(fbu + p, px, 4u); p += 4u;
+        fbu[p++] = 2u; /* 2 coloured subrects */
+        /* Subrect 0: Magenta at (0,0) 3x3 */
+        encode_rgb_for_pf(0xEEu, 0x11u, 0xCCu, &active_pf, px);
+        memcpy(fbu + p, px, 4u); p += 4u;
+        fbu[p++] = 0x00u;
+        fbu[p++] = (uint8_t)(((3u - 1u) << 4) | (3u - 1u));
+        /* Subrect 1: Yellow at (8,8) 4x2 */
+        encode_rgb_for_pf(0xFFu, 0xEEu, 0x00u, &active_pf, px);
+        memcpy(fbu + p, px, 4u); p += 4u;
+        fbu[p++] = (uint8_t)((8u << 4) | 8u);
+        fbu[p++] = (uint8_t)(((4u - 1u) << 4) | (2u - 1u));
+
+        /* Tile (1,1): Raw(0x01) -> 16x16 gradient pixels */
+        fbu[p++] = 0x01u;
+        for (uint16_t ty = 0u; ty < 16u; ty++) {
+            for (uint16_t tx = 0u; tx < 16u; tx++) {
+                encode_rgb_for_pf((uint8_t)(0x40u + tx), (uint8_t)(0x80u + ty), 0xA0u, &active_pf, px);
+                memcpy(fbu + p, px, 4u); p += 4u;
+            }
+        }
+
+        /* Rect 2: Partial edge Hextile 10x6 at (48,0) */
+        put_be16(fbu + p, 48u); p += 2u;
+        put_be16(fbu + p, 0u);  p += 2u;
+        put_be16(fbu + p, 10u); p += 2u;
+        put_be16(fbu + p, 6u);  p += 2u;
+        put_be32(fbu + p, (uint32_t)K93_VNC_ENC_HEXTILE); p += 4u;
+        fbu[p++] = 0x02u | 0x08u | 0x10u;
+        encode_rgb_for_pf(0x77u, 0x11u, 0x99u, &active_pf, px); /* bg Purple */
+        memcpy(fbu + p, px, 4u); p += 4u;
+        fbu[p++] = 1u;
+        encode_rgb_for_pf(0x00u, 0xEEu, 0xFFu, &active_pf, px); /* Cyan at (2,1) 3x2 */
+        memcpy(fbu + p, px, 4u); p += 4u;
+        fbu[p++] = (uint8_t)((2u << 4) | 1u);
+        fbu[p++] = (uint8_t)(((3u - 1u) << 4) | (2u - 1u));
+
+        /* Rect 3: Raw 4x4 at (40,20) -> Lime */
+        put_be16(fbu + p, 40u); p += 2u;
+        put_be16(fbu + p, 20u); p += 2u;
+        put_be16(fbu + p, 4u);  p += 2u;
+        put_be16(fbu + p, 4u);  p += 2u;
+        put_be32(fbu + p, (uint32_t)K93_VNC_ENC_RAW); p += 4u;
+        encode_rgb_for_pf(0x22u, 0xDDu, 0x33u, &active_pf, px);
+        for (int k = 0; k < 16; k++) {
+            memcpy(fbu + p, px, 4u); p += 4u;
+        }
+
+        (void)send(cfd, fbu, p, 0);
+    }
+
+    /* Wait briefly for client disconnect */
+    (void)recv(cfd, buf, sizeof(buf), 0);
+
+done:
+    close(cfd);
+    return NULL;
+}
+
+static void test_vnc_macos_ard_hextile_loopback(void) {
+    /* Pass 1: Valid ARD Type 30 credentials + Hextile & Raw dirty rect verification */
+    {
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        TEST_ASSERT(lfd >= 0, "create ARD loopback socket");
+        if (lfd < 0) return;
+        int yes = 1;
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        TEST_ASSERT(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(lfd, 2) == 0,
+                    "bind & listen ARD loopback");
+        socklen_t alen = sizeof(addr);
+        getsockname(lfd, (struct sockaddr *)&addr, &alen);
+        uint16_t port = ntohs(addr.sin_port);
+
+        MockMacOSARDServer srv;
+        memset(&srv, 0, sizeof(srv));
+        srv.listen_fd = lfd;
+        snprintf(srv.expected_user, sizeof(srv.expected_user), "testmac");
+        snprintf(srv.expected_pass, sizeof(srv.expected_pass), "ard-pass-11");
+
+        pthread_t th;
+        pthread_create(&th, NULL, mock_macos_ard_server_thread, &srv);
+
+        VNCCbState cbs;
+        memset(&cbs, 0, sizeof(cbs));
+        K93VNCConfig cfg;
+        k93_vnc_config_init(&cfg);
+        snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+        cfg.port = port;
+        snprintf(cfg.username, sizeof(cfg.username), "testmac");
+        snprintf(cfg.password, sizeof(cfg.password), "ard-pass-11");
+        cfg.prefer_tls = false;
+        cfg.allow_plain_fallback = true;
+        cfg.timeout_ms = 5000u;
+        cfg.callbacks.on_dirty_rect = on_vnc_dirty;
+        cfg.callbacks.user_ctx = &cbs;
+
+        K93VNCClient *cli = k93_vnc_client_create(&cfg);
+        TEST_ASSERT(cli != NULL, "ARD VNC client created");
+        TEST_ASSERT(k93_vnc_connect(cli) == K93_VNC_OK && k93_vnc_is_connected(cli),
+                    "loopback RFB 003.889 + Apple ARD Type 30 handshake succeeded");
+        TEST_ASSERT(k93_vnc_negotiated_security(cli) == K93_VNC_SEC_ARD,
+                    "VNC client negotiated Apple ARD security type 30");
+        TEST_ASSERT(k93_vnc_fb_width(cli) == 64u && k93_vnc_fb_height(cli) == 48u &&
+                    strcmp(k93_vnc_desktop_name(cli), "MockMacBook") == 0,
+                    "ARD ServerInit 64x48 & MockMacBook desktop name exact");
+
+        TEST_ASSERT(k93_vnc_request_update(cli, false, 0u, 0u, 0u, 0u) == K93_VNC_OK,
+                    "ARD send initial FramebufferUpdateRequest");
+        TEST_ASSERT(k93_vnc_poll_message(cli, 3000u) == 1 && cbs.dirty_rects == 3,
+                    "ARD received Hextile (full + partial) & Raw FramebufferUpdate");
+
+        const uint8_t *fb = k93_vnc_fb_pixels(cli);
+        TEST_ASSERT(fb != NULL, "ARD framebuffer allocated");
+        if (fb) {
+            /* Tile (0,0): bg Teal (0x10,0x80,0x90), fg Orange (0xF0,0x70,0x20) at (2..5,3..7) */
+            const uint8_t *t00_bg = fb + (0u * 64u + 0u) * 4u;
+            const uint8_t *t00_fg = fb + (3u * 64u + 2u) * 4u;
+            const uint8_t *t00_fg2 = fb + (7u * 64u + 5u) * 4u;
+            const uint8_t *t00_out = fb + (7u * 64u + 6u) * 4u;
+            TEST_ASSERT(t00_bg[0] == 0x10u && t00_bg[1] == 0x80u && t00_bg[2] == 0x90u && t00_bg[3] == 0xFFu,
+                        "Hextile Tile(0,0) BackgroundSpecified Teal exact");
+            TEST_ASSERT(t00_fg[0] == 0xF0u && t00_fg[1] == 0x70u && t00_fg[2] == 0x20u &&
+                        t00_fg2[0] == 0xF0u && t00_fg2[1] == 0x70u && t00_fg2[2] == 0x20u,
+                        "Hextile Tile(0,0) ForegroundSpecified + AnySubrects Orange exact");
+            TEST_ASSERT(t00_out[0] == 0x10u && t00_out[1] == 0x80u && t00_out[2] == 0x90u,
+                        "Hextile Tile(0,0) outside subrect remains Teal");
+
+            /* Tile (1,0) at x=16..31, y=0..15: persisted Teal bg + persisted Orange fg at (17,1) */
+            const uint8_t *t10_bg = fb + (0u * 64u + 16u) * 4u;
+            const uint8_t *t10_fg = fb + (1u * 64u + 17u) * 4u;
+            TEST_ASSERT(t10_bg[0] == 0x10u && t10_bg[1] == 0x80u && t10_bg[2] == 0x90u,
+                        "Hextile Tile(1,0) persisted background Teal exact");
+            TEST_ASSERT(t10_fg[0] == 0xF0u && t10_fg[1] == 0x70u && t10_fg[2] == 0x20u,
+                        "Hextile Tile(1,0) persisted foreground Orange exact");
+
+            /* Tile (0,1) at x=0..15, y=16..31: Navy bg, Magenta (0,16), Yellow (8,24) */
+            const uint8_t *t01_mag = fb + (16u * 64u + 0u) * 4u;
+            const uint8_t *t01_yel = fb + (24u * 64u + 8u) * 4u;
+            const uint8_t *t01_nav = fb + (31u * 64u + 15u) * 4u;
+            TEST_ASSERT(t01_mag[0] == 0xEEu && t01_mag[1] == 0x11u && t01_mag[2] == 0xCCu,
+                        "Hextile Tile(0,1) SubrectsColoured Magenta exact");
+            TEST_ASSERT(t01_yel[0] == 0xFFu && t01_yel[1] == 0xEEu && t01_yel[2] == 0x00u,
+                        "Hextile Tile(0,1) SubrectsColoured Yellow exact");
+            TEST_ASSERT(t01_nav[0] == 0x12u && t01_nav[1] == 0x23u && t01_nav[2] == 0x45u,
+                        "Hextile Tile(0,1) BackgroundSpecified Navy exact");
+
+            /* Tile (1,1) at x=16..31, y=16..31: Raw subencoding gradient */
+            const uint8_t *t11_tl = fb + (16u * 64u + 16u) * 4u;
+            const uint8_t *t11_br = fb + (31u * 64u + 31u) * 4u;
+            TEST_ASSERT(t11_tl[0] == 0x40u && t11_tl[1] == 0x80u && t11_tl[2] == 0xA0u &&
+                        t11_br[0] == 0x4Fu && t11_br[1] == 0x8Fu && t11_br[2] == 0xA0u,
+                        "Hextile Tile(1,1) Raw subencoding pixels exact");
+
+            /* Rect 2: Partial 10x6 Hextile at (48,0): Purple bg + Cyan at (50,1) */
+            const uint8_t *p_purp = fb + (0u * 64u + 48u) * 4u;
+            const uint8_t *p_cyan = fb + (1u * 64u + 50u) * 4u;
+            TEST_ASSERT(p_purp[0] == 0x77u && p_purp[1] == 0x11u && p_purp[2] == 0x99u &&
+                        p_cyan[0] == 0x00u && p_cyan[1] == 0xEEu && p_cyan[2] == 0xFFu,
+                        "Hextile partial edge 10x6 tile pixels exact");
+
+            /* Rect 3: Raw 4x4 at (40,20): Lime (0x22,0xDD,0x33,0xFF) */
+            const uint8_t *p_raw = fb + (20u * 64u + 40u) * 4u;
+            TEST_ASSERT(p_raw[0] == 0x22u && p_raw[1] == 0xDDu && p_raw[2] == 0x33u && p_raw[3] == 0xFFu,
+                        "ARD Raw 4x4 dirty rect Lime pixel exact");
+        }
+
+        k93_vnc_client_destroy(cli);
+        pthread_join(th, NULL);
+        close(lfd);
+
+        TEST_ASSERT(srv.saw_rfb38 == 1 && srv.saw_ard_selected == 1 && srv.auth_ok == 1,
+                    "mock macOS server verified RFB 3.889->3.8 + ARD Type 30 DH+AES auth");
+        TEST_ASSERT(srv.saw_set_pf == 1 && srv.saw_hextile_enc == 1 && srv.saw_fb_req == 1,
+                    "mock macOS server observed SetPixelFormat + Hextile encoding + FBUpdateRequest");
+    }
+
+    /* Pass 2: Wrong password rejection -> K93_VNC_ERR_AUTH + server reason string */
+    {
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        TEST_ASSERT(lfd >= 0, "create ARD reject loopback socket");
+        if (lfd < 0) return;
+        int yes = 1;
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 2) != 0) {
+            close(lfd);
+            return;
+        }
+        socklen_t alen = sizeof(addr);
+        getsockname(lfd, (struct sockaddr *)&addr, &alen);
+        uint16_t port = ntohs(addr.sin_port);
+
+        MockMacOSARDServer srv;
+        memset(&srv, 0, sizeof(srv));
+        srv.listen_fd = lfd;
+        snprintf(srv.expected_user, sizeof(srv.expected_user), "testmac");
+        snprintf(srv.expected_pass, sizeof(srv.expected_pass), "ard-pass-11");
+
+        pthread_t th;
+        pthread_create(&th, NULL, mock_macos_ard_server_thread, &srv);
+
+        K93VNCConfig cfg;
+        k93_vnc_config_init(&cfg);
+        snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+        cfg.port = port;
+        snprintf(cfg.username, sizeof(cfg.username), "testmac");
+        snprintf(cfg.password, sizeof(cfg.password), "wrong-password");
+        cfg.prefer_tls = false;
+        cfg.allow_plain_fallback = true;
+        cfg.timeout_ms = 5000u;
+
+        K93VNCClient *cli = k93_vnc_client_create(&cfg);
+        int rc = k93_vnc_connect(cli);
+        TEST_ASSERT(rc == K93_VNC_ERR_AUTH && !k93_vnc_is_connected(cli),
+                    "ARD wrong password returns K93_VNC_ERR_AUTH and stays disconnected");
+        TEST_ASSERT(strstr(k93_vnc_last_error(cli), "Invalid ARD credentials") != NULL,
+                    "ARD k93_vnc_last_error preserves server rejection reason string");
+
+        k93_vnc_client_destroy(cli);
+        pthread_join(th, NULL);
+        close(lfd);
+
+        TEST_ASSERT(srv.auth_rejected == 1 && srv.auth_ok == 0,
+                    "mock macOS server verified wrong-password rejection path");
+    }
+}
+
+/* Adversarial VNC loopback:
+ *   mode 0 = 1x1 Zlib zip-bomb
+ *   mode 1 = 1.8 GB ServerCutText DoS
+ *   mode 2 = Hextile partial edge tile (10x6) with out-of-bounds subrect
+ *   mode 3 = Apple ARD Type 30 trivial peer_pub == 1
+ *   mode 4 = Apple ARD Type 30 degenerate peer_pub == prime - 1
+ */
 typedef struct MockVNCAdversarial {
     int listen_fd;
-    int attack_mode; /* 0 = zlib zip bomb, 1 = oversized ServerCutText */
+    int attack_mode;
 } MockVNCAdversarial;
 
 static void *mock_vnc_adv_thread(void *arg) {
@@ -389,6 +1092,32 @@ static void *mock_vnc_adv_thread(void *arg) {
     struct timeval tv = { 3, 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     uint8_t buf[256];
+
+    if (m->attack_mode == 3 || m->attack_mode == 4) {
+        (void)send(cfd, "RFB 003.889\n", 12u, 0);
+        if (read_exact_fd(cfd, buf, 12u) != 0) goto done;
+        uint8_t sec[2] = { 1u, (uint8_t)K93_VNC_SEC_ARD };
+        (void)send(cfd, sec, 2u, 0);
+        if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+
+        uint8_t prime[64], bad_pub[64];
+        fill_prime_512(prime);
+        if (m->attack_mode == 3) {
+            memset(bad_pub, 0, sizeof(bad_pub));
+            bad_pub[63] = 1u; /* Trivial peer_pub == 1 */
+        } else {
+            memcpy(bad_pub, prime, sizeof(bad_pub));
+            bad_pub[63] = (uint8_t)(bad_pub[63] - 1u); /* Degenerate peer_pub == prime - 1 (prime is odd) */
+        }
+        uint8_t dh_msg[4 + 64 + 64];
+        put_be16(dh_msg + 0, 2u);
+        put_be16(dh_msg + 2, 64u);
+        memcpy(dh_msg + 4, prime, 64u);
+        memcpy(dh_msg + 68, bad_pub, 64u);
+        (void)send(cfd, dh_msg, sizeof(dh_msg), 0);
+        (void)recv(cfd, buf, sizeof(buf), 0);
+        goto done;
+    }
 
     (void)send(cfd, "RFB 003.008\n", 12u, 0);
     if (read_exact_fd(cfd, buf, 12u) != 0) goto done;
@@ -431,13 +1160,30 @@ static void *mock_vnc_adv_thread(void *arg) {
         put_be32(fbu + p, (uint32_t)zlen); p += 4u;
         memcpy(fbu + p, bomb_z, (size_t)zlen); p += (size_t)zlen;
         (void)send(cfd, fbu, p, 0);
-    } else {
+    } else if (m->attack_mode == 1) {
         /* Send ServerCutText claiming 1.8 GB payload */
         uint8_t cut[8];
         cut[0] = K93_VNC_S2C_SERVER_CUT_TEXT;
         cut[1] = 0u; cut[2] = 0u; cut[3] = 0u;
         put_be32(cut + 4u, 0x70000000u);
         (void)send(cfd, cut, sizeof(cut), 0);
+    } else if (m->attack_mode == 2) {
+        /* Send Hextile partial edge tile 10x6 with subrect x=8,w=4 (exceeds tile width 10) */
+        uint8_t fbu[64];
+        size_t p = 0u;
+        fbu[p++] = K93_VNC_S2C_FB_UPDATE;
+        fbu[p++] = 0u;
+        put_be16(fbu + p, 1u); p += 2u;
+        put_be16(fbu + p, 0u); p += 2u;
+        put_be16(fbu + p, 0u); p += 2u;
+        put_be16(fbu + p, 10u); p += 2u;
+        put_be16(fbu + p, 6u); p += 2u;
+        put_be32(fbu + p, (uint32_t)K93_VNC_ENC_HEXTILE); p += 4u;
+        fbu[p++] = 0x08u; /* AnySubrects */
+        fbu[p++] = 1u;    /* 1 subrect */
+        fbu[p++] = (uint8_t)((8u << 4) | 0u);          /* x=8, y=0 */
+        fbu[p++] = (uint8_t)(((4u - 1u) << 4) | 0u);   /* w=4 -> 8+4=12 > 10! */
+        (void)send(cfd, fbu, p, 0);
     }
     /* Wait briefly for client to reject & close */
     (void)recv(cfd, buf, sizeof(buf), 0);
@@ -447,7 +1193,7 @@ done:
 }
 
 static void test_vnc_adversarial_loopback(void) {
-    for (int mode = 0; mode < 2; mode++) {
+    for (int mode = 0; mode < 5; mode++) {
         int lfd = socket(AF_INET, SOCK_STREAM, 0);
         if (lfd < 0) return;
         int yes = 1;
@@ -474,16 +1220,32 @@ static void test_vnc_adversarial_loopback(void) {
         strncpy(cfg.host, "127.0.0.1", sizeof(cfg.host) - 1u);
         cfg.port = port;
         cfg.prefer_tls = false;
+        cfg.allow_plain_fallback = true;
         cfg.timeout_ms = 2000u;
+        if (mode == 3 || mode == 4) {
+            snprintf(cfg.username, sizeof(cfg.username), "testmac");
+            snprintf(cfg.password, sizeof(cfg.password), "ard-pass-11");
+        }
         K93VNCClient *cli = k93_vnc_client_create(&cfg);
-        TEST_ASSERT(cli != NULL && k93_vnc_connect(cli) == K93_VNC_OK, "adv VNC connected");
-        int prc = k93_vnc_poll_message(cli, 2000u);
-        if (mode == 0) {
-            TEST_ASSERT(prc == K93_VNC_ERR_DECOMPRESS,
-                        "VNC Zlib zip-bomb (excess decompressed bytes) hard-aborted");
+        if (mode == 3) {
+            TEST_ASSERT(cli != NULL && k93_vnc_connect(cli) == K93_VNC_ERR_PROTOCOL,
+                        "ARD rejects trivial server peer_pub == 1");
+        } else if (mode == 4) {
+            TEST_ASSERT(cli != NULL && k93_vnc_connect(cli) == K93_VNC_ERR_PROTOCOL,
+                        "ARD rejects degenerate server peer_pub == prime - 1");
         } else {
-            TEST_ASSERT(prc == K93_VNC_ERR_BOUNDS,
-                        "VNC oversized 1.8GB ServerCutText rejected immediately without blocking");
+            TEST_ASSERT(cli != NULL && k93_vnc_connect(cli) == K93_VNC_OK, "adv VNC connected");
+            int prc = k93_vnc_poll_message(cli, 2000u);
+            if (mode == 0) {
+                TEST_ASSERT(prc == K93_VNC_ERR_DECOMPRESS,
+                            "VNC Zlib zip-bomb (excess decompressed bytes) hard-aborted");
+            } else if (mode == 1) {
+                TEST_ASSERT(prc == K93_VNC_ERR_BOUNDS,
+                            "VNC oversized 1.8GB ServerCutText rejected immediately without blocking");
+            } else {
+                TEST_ASSERT(prc == K93_VNC_ERR_BOUNDS,
+                            "VNC Hextile out-of-bounds subrect in partial 10x6 tile rejected");
+            }
         }
         k93_vnc_client_destroy(cli);
         pthread_join(th, NULL);
@@ -618,6 +1380,24 @@ static void test_rustdesk_unit_and_adversarial(void) {
                                          parsed_ip, sizeof(parsed_ip), &parsed_port) == K93_RD_OK &&
                 parsed_port == 21118u,
                 "socket addr parser accepts clean host:port");
+
+    /* Pre-connect interrupt preservation for RustDesk */
+    {
+        K93RDConfig rd_cfg;
+        k93_rd_config_init(&rd_cfg);
+        rd_cfg.mode = K93_RD_MODE_DIRECT_LAN;
+        snprintf(rd_cfg.host, sizeof(rd_cfg.host), "127.0.0.1");
+        rd_cfg.port = 21118u;
+        rd_cfg.timeout_ms = 500u;
+        K93RDClient *rd_cli = k93_rd_client_create(&rd_cfg);
+        TEST_ASSERT(rd_cli != NULL, "pre-interrupt RustDesk client created");
+        if (rd_cli) {
+            k93_rd_interrupt(rd_cli);
+            TEST_ASSERT(k93_rd_connect(rd_cli) == K93_RD_ERR_CLOSED,
+                        "RustDesk k93_rd_connect respects prior k93_rd_interrupt immediately");
+            k93_rd_client_destroy(rd_cli);
+        }
+    }
 }
 
 typedef struct MockRDServer {
@@ -956,7 +1736,9 @@ static void test_rustdesk_adversarial_security(void) {
 
 int main(void) {
     test_vnc_unit_and_adversarial();
+    test_vnc_ard_crypto_unit();
     test_vnc_loopback_roundtrip();
+    test_vnc_macos_ard_hextile_loopback();
     test_vnc_adversarial_loopback();
     test_rustdesk_unit_and_adversarial();
     test_rustdesk_loopback_roundtrip();

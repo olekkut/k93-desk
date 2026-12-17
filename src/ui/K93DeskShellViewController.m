@@ -39,7 +39,7 @@
                                                                  theme:resolved];
     K93DiagnosticsViewController *diag = [[K93DiagnosticsViewController alloc] initWithTheme:resolved];
     diag.appDisplayName = @"K93Desk";
-    diag.appVersionString = @"1.0.0";
+    diag.appVersionString = @"1.1.0";
     diag.topContentInset = 76.0f;
 
     NSArray<K93ShellTabItem *> *items = @[
@@ -63,7 +63,7 @@
         protocols.topContentInset = 76.0f;
         diag.topContentInset = 76.0f;
 
-        self.leftStatusText = @"K93Desk 1.0";
+        self.leftStatusText = @"K93Desk 1.1";
         self.leftStatusIconName = @"wifi";
         self.leftStatusAccentBarVisible = YES;
 
@@ -71,10 +71,13 @@
 
         self.onLeftStatusTapped = ^(UIView *anchorView) {
             (void)anchorView;
-            if (weakSelf.sessionManager.hasActiveSession) {
-                [weakSelf selectTabAtIndex:1];
+            K93DeskShellViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (strongSelf.sessionManager.hasActiveSession ||
+                strongSelf.sessionManager.lastErrorMessage.length > 0) {
+                [strongSelf selectTabAtIndex:1];
             } else {
-                [weakSelf selectTabAtIndex:0];
+                [strongSelf selectTabAtIndex:0];
             }
         };
 
@@ -104,6 +107,16 @@
         };
         canvas.onRequestOpenHostsTab = ^{
             [weakSelf selectTabAtIndex:0];
+        };
+        canvas.onRequestEditHost = ^(NSString * _Nullable hostId) {
+            K93DeskShellViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf selectTabAtIndex:0];
+            if (hostId.length > 0) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [strongSelf.hostsVC presentEditFlowForHostId:hostId];
+                });
+            }
         };
         canvas.onSessionStateMessage = ^(NSString *message, NSString * _Nullable iconName) {
             [weakSelf showToast:message iconName:iconName];
@@ -151,12 +164,16 @@
         });
         return;
     }
-    if (self.sessionManager.hasActiveSession) {
+    if (self.sessionManager.isStreaming) {
         NSString *pName = [NSString stringWithUTF8String:k93_desk_protocol_name(self.sessionManager.activeProtocol)];
         self.leftStatusText = [NSString stringWithFormat:@"%@ LIVE", pName];
         self.leftStatusIconName = @"video";
+    } else if (self.sessionManager.isConnecting) {
+        NSString *pName = [NSString stringWithUTF8String:k93_desk_protocol_name(self.sessionManager.activeProtocol)];
+        self.leftStatusText = [NSString stringWithFormat:@"%@ CONNECTING...", pName];
+        self.leftStatusIconName = @"network";
     } else {
-        self.leftStatusText = @"K93Desk 1.0";
+        self.leftStatusText = @"K93Desk 1.1";
         self.leftStatusIconName = @"wifi";
     }
 }
@@ -200,6 +217,7 @@
         return;
     }
     [self selectTabAtIndex:1];
+    [self handleSessionNotification:nil];
     [self.hostsVC reloadHosts];
     [self.protocolsVC refreshState];
     [self showToast:[NSString stringWithFormat:@"Connecting %s (%s)...",
@@ -210,10 +228,13 @@
 
 - (void)hostsViewControllerDidRequestDisconnect:(K93DeskHostsViewController *)controller {
     (void)controller;
+    BOOL wasConnecting = self.sessionManager.isConnecting;
     [self.sessionManager disconnectActiveSession];
+    [self handleSessionNotification:nil];
     [self.hostsVC reloadHosts];
     [self.protocolsVC refreshState];
-    [self showToast:@"Session disconnected (0 KB backend RAM)" iconName:@"stop"];
+    [self showToast:(wasConnecting ? @"Connection cancelled" : @"Session disconnected (0 KB backend RAM)")
+           iconName:@"stop"];
 }
 
 - (void)hostsViewController:(K93DeskHostsViewController *)controller
@@ -248,7 +269,7 @@
 
 - (K93MenuSheetController *)buildQuickControlsMenuForTheme:(K93Theme *)theme {
     K93MenuSheetController *menu = [[K93MenuSheetController alloc] initWithTitle:@"K93Desk Appliance Controls"
-                                                                         message:@"5-Engine Remote Desktop & Wireless Monitor"
+                                                                         message:@"K93Desk 1.1 | 5-Engine Remote Desktop & Wireless Monitor"
                                                                            theme:theme];
     __weak typeof(self) weakSelf = self;
 
@@ -265,8 +286,8 @@
         [weakSelf setChromeHidden:next animated:YES];
     }]];
 
-    [menu addAction:[K93MenuAction actionWithTitle:@"4:4:4 Calibration Pattern"
-                                          subtitle:@"Render 1024x768 1:1 PowerVR test surface"
+    [menu addAction:[K93MenuAction actionWithTitle:@"Local GPU Test Pattern"
+                                          subtitle:@"Offline 1024x768 1:1 PowerVR calibration surface"
                                         detailText:@"1:1"
                                           iconName:@"grid"
                                              style:K93MenuActionStyleDefault
@@ -289,11 +310,15 @@
     }]];
 
     if (self.sessionManager.hasActiveSession) {
-        [menu addAction:[K93MenuAction actionWithTitle:@"Disconnect Active Session"
+        NSString *stopTitle = self.sessionManager.isConnecting
+            ? @"Cancel Connecting Session"
+            : @"Disconnect Active Session";
+        [menu addAction:[K93MenuAction actionWithTitle:stopTitle
                                               iconName:@"stop"
                                                  style:K93MenuActionStyleDestructive
                                                handler:^{
             [weakSelf.sessionManager disconnectActiveSession];
+            [weakSelf handleSessionNotification:nil];
             [weakSelf.hostsVC reloadHosts];
             [weakSelf.protocolsVC refreshState];
         }]];

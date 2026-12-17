@@ -1,6 +1,6 @@
 /*
  * K93VNCBackend.m
- * K93Desk v1.0.0 - Objective-C ARC VNC / RFB 3.8 Backend (<K93DeskBackend>)
+ * K93Desk v1.1.0 - Objective-C ARC VNC / RFB 3.8 & 3.889 (ARD) Backend (<K93DeskBackend>)
  *
  * Threading & Jetsam safety:
  * - All socket/TLS/RFB reads and writes execute strictly on a single serial
@@ -9,7 +9,9 @@
  *   switches, and desktop resize requests are pushed to a bounded ring under
  *   _lock and wake poll() immediately via a non-blocking self-pipe.
  * - Dirty-rect GLES uploads are packed tightly and dispatched asynchronously
- *   to the main queue with a generation token and max-4 in-flight cap, so
+ *   to the main queue BEFORE delegate notification, with immediate main-thread
+ *   presentation, a generation token, and bounded count/byte backpressure
+ *   (with automatic full-frame resync if a burst ever saturates the queue), so
  *   -disconnect joins _ioQueue synchronously with zero deadlock or leaks.
  * - Tight JPEG tiles decode via ImageIO CGImageSourceCreateImageAtIndex into
  *   an RGBA8888 CGBitmapContext (zero [UIImage imageWithData:], zero iOS 9+ APIs).
@@ -25,7 +27,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-static const NSInteger kK93VNCMaxPendingGLUploads = 4;
+static const NSInteger kK93VNCMaxPendingGLUploads = 16;
+static const size_t    kK93VNCMaxPendingGLBytes   = (8u * 1024u * 1024u);
 #define K93_VNC_INPUT_QUEUE_CAP 128u
 
 static uint64_t k93VNCBackendNowUs(void) {
@@ -178,6 +181,9 @@ static int k93VNCBackendDecodeJPEG(const uint8_t *jpegData,
     BOOL _stopRequested;
     uint64_t _sessionGen;
     NSInteger _pendingGLUploads;
+    size_t _pendingGLBytes;
+    BOOL _needsFullGLResync;
+    BOOL _pendingPostResizeRefresh;
     K93DeskSessionStats _cachedStats;
     BOOL _isWiredUSB;
 
@@ -199,6 +205,7 @@ static int k93VNCBackendDecodeJPEG(const uint8_t *jpegData,
 - (void)handleCoreDirtyRect:(const K93DeskDirtyRect *)rect;
 - (void)handleCoreResizeWidth:(uint16_t)width height:(uint16_t)height;
 - (void)handleCoreClipboard:(const char *)utf8Text length:(size_t)len;
+- (void)handleCoreStageMessage:(NSString *)stageMsg;
 @end
 
 static void k93VNCCoreDirtyRectCB(const K93DeskDirtyRect *rect, void *userCtx) {
@@ -222,6 +229,16 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
     }
 }
 
+static void k93VNCCoreStageCB(const char *stageMsg, void *userCtx) {
+    K93VNCBackend *backend = (__bridge K93VNCBackend *)userCtx;
+    if (backend && stageMsg && stageMsg[0] != '\0') {
+        NSString *msg = [NSString stringWithUTF8String:stageMsg];
+        if (msg.length > 0) {
+            [backend handleCoreStageMessage:msg];
+        }
+    }
+}
+
 @implementation K93VNCBackend
 
 @synthesize delegate = _delegate;
@@ -240,6 +257,9 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
         _stopRequested = NO;
         _sessionGen = 0u;
         _pendingGLUploads = 0;
+        _pendingGLBytes = 0u;
+        _needsFullGLResync = NO;
+        _pendingPostResizeRefresh = NO;
         memset(&_cachedStats, 0, sizeof(_cachedStats));
         _cachedStats.protocol = K93_DESK_PROTO_VNC;
         _cachedStats.state = K93_DESK_STATE_DISCONNECTED;
@@ -361,9 +381,13 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
 
 - (void)transitionState:(K93DeskConnectionState)newState message:(nullable NSString *)message {
     [_lock lock];
+    if (_stopRequested && newState != K93_DESK_STATE_DISCONNECTED) {
+        [_lock unlock];
+        return;
+    }
     _state = newState;
     _cachedStats.state = newState;
-    if (message) {
+    if (message && message.UTF8String != NULL) {
         snprintf(_cachedStats.status_message,
                  sizeof(_cachedStats.status_message),
                  "%s",
@@ -378,14 +402,32 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
 }
 
 - (void)emitErrorCode:(K93DeskErrorCode)code message:(NSString *)message {
+    [_lock lock];
+    BOOL stopping = _stopRequested;
+    id<K93DeskBackendDelegate> del = _delegate;
+    [_lock unlock];
+    if (stopping) {
+        return;
+    }
     NSError *err = [self makeErrorWithCode:code message:message];
-    id<K93DeskBackendDelegate> del = self.delegate;
     if (del && [del respondsToSelector:@selector(deskBackend:didEncounterError:)]) {
         [del deskBackend:self didEncounterError:err];
     }
 }
 
 #pragma mark - Core Callbacks (Invoked on _ioQueue)
+
+- (void)handleCoreStageMessage:(NSString *)stageMsg {
+    if (stageMsg.length == 0) {
+        return;
+    }
+    [_lock lock];
+    BOOL emit = (!_stopRequested && _state == K93_DESK_STATE_CONNECTING);
+    [_lock unlock];
+    if (emit) {
+        [self transitionState:K93_DESK_STATE_CONNECTING message:stageMsg];
+    }
+}
 
 - (void)handleCoreResizeWidth:(uint16_t)width height:(uint16_t)height {
     [_lock lock];
@@ -394,6 +436,9 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
     K93GLESFramebufferRenderer *renderer = _fbRenderer;
     _cachedStats.video_width = width;
     _cachedStats.video_height = height;
+    if (_state == K93_DESK_STATE_STREAMING) {
+        _pendingPostResizeRefresh = YES;
+    }
     [_lock unlock];
 
     if (!renderer || width == 0u || height == 0u) {
@@ -425,77 +470,112 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
         return;
     }
 
-    id<K93DeskBackendDelegate> del = self.delegate;
-    if (del && [del respondsToSelector:@selector(deskBackend:didReceiveDirtyRect:)]) {
-        [del deskBackend:self didReceiveDirtyRect:rect];
+    size_t rowBytes = (size_t)rect->width * 4u;
+    if ((size_t)rect->height > SIZE_MAX / rowBytes) {
+        return;
     }
+    size_t totalBytes = rowBytes * (size_t)rect->height;
 
     [_lock lock];
-    BOOL skipGL = (_stopRequested || _fbRenderer == nil || _pendingGLUploads >= kK93VNCMaxPendingGLUploads);
+    BOOL hasRenderer = (_fbRenderer != nil);
+    BOOL backpressured = (_pendingGLUploads >= kK93VNCMaxPendingGLUploads ||
+                          _pendingGLBytes + totalBytes > kK93VNCMaxPendingGLBytes);
+    BOOL skipGL = (_stopRequested || !hasRenderer || backpressured);
+    if (!_stopRequested && hasRenderer && backpressured) {
+        _needsFullGLResync = YES;
+    }
     uint64_t gen = _sessionGen;
     BOOL lossless = _still444Active;
     if (!skipGL) {
         _pendingGLUploads++;
+        _pendingGLBytes += totalBytes;
     }
     [_lock unlock];
 
-    if (skipGL) {
-        return;
-    }
-
-    size_t rowBytes = (size_t)rect->width * 4u;
-    size_t totalBytes = rowBytes * (size_t)rect->height;
-    NSMutableData *packed = [NSMutableData dataWithLength:totalBytes];
-    if (!packed) {
-        [_lock lock];
-        if (_pendingGLUploads > 0) {
-            _pendingGLUploads--;
-        }
-        [_lock unlock];
-        return;
-    }
-
-    uint8_t *dst = (uint8_t *)packed.mutableBytes;
-    const uint8_t *src = rect->pixels;
-    size_t srcStride = (rect->stride_bytes >= rowBytes) ? rect->stride_bytes : rowBytes;
-    for (uint16_t y = 0u; y < rect->height; y++) {
-        memcpy(dst + (size_t)y * rowBytes, src + (size_t)y * srcStride, rowBytes);
-    }
-
-    CGRect dirtyCGRect = CGRectMake((CGFloat)rect->x,
-                                    (CGFloat)rect->y,
-                                    (CGFloat)rect->width,
-                                    (CGFloat)rect->height);
-    NSInteger fbW = (NSInteger)rect->fb_width;
-    NSInteger fbH = (NSInteger)rect->fb_height;
-
-    __weak K93VNCBackend *weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        K93VNCBackend *strongSelf = weakSelf;
-        if (!strongSelf) {
-            return;
-        }
-        [strongSelf->_lock lock];
-        if (strongSelf->_pendingGLUploads > 0) {
-            strongSelf->_pendingGLUploads--;
-        }
-        BOOL stale = (strongSelf->_sessionGen != gen || strongSelf->_stopRequested);
-        K93GLESFramebufferRenderer *r = strongSelf->_fbRenderer;
-        [strongSelf->_lock unlock];
-
-        if (stale || !r || !r.glesContext || r.glesContext.backgrounded) {
-            return;
-        }
-        if (r.framebufferWidth != fbW ||
-            r.framebufferHeight != fbH ||
-            r.pixelFormat != K93GLESPixelFormatRGBA8) {
-            r.filterMode = lossless ? K93GLESFilterModeNearest : K93GLESFilterModeLinear;
-            if (![r configureWithWidth:fbW height:fbH pixelFormat:K93GLESPixelFormatRGBA8]) {
-                return;
+    if (!skipGL) {
+        NSMutableData *packed = [NSMutableData dataWithLength:totalBytes];
+        if (!packed) {
+            [_lock lock];
+            if (_pendingGLUploads > 0) {
+                _pendingGLUploads--;
             }
+            if (_pendingGLBytes >= totalBytes) {
+                _pendingGLBytes -= totalBytes;
+            } else {
+                _pendingGLBytes = 0u;
+            }
+            _needsFullGLResync = YES;
+            [_lock unlock];
+        } else {
+            uint8_t *dst = (uint8_t *)packed.mutableBytes;
+            const uint8_t *src = rect->pixels;
+            size_t srcStride = (rect->stride_bytes >= rowBytes) ? rect->stride_bytes : rowBytes;
+            for (uint16_t y = 0u; y < rect->height; y++) {
+                memcpy(dst + (size_t)y * rowBytes, src + (size_t)y * srcStride, rowBytes);
+            }
+
+            CGRect dirtyCGRect = CGRectMake((CGFloat)rect->x,
+                                            (CGFloat)rect->y,
+                                            (CGFloat)rect->width,
+                                            (CGFloat)rect->height);
+            NSInteger fbW = (NSInteger)rect->fb_width;
+            NSInteger fbH = (NSInteger)rect->fb_height;
+
+            __weak K93VNCBackend *weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                K93VNCBackend *strongSelf = weakSelf;
+                if (!strongSelf) {
+                    return;
+                }
+                [strongSelf->_lock lock];
+                if (strongSelf->_pendingGLUploads > 0) {
+                    strongSelf->_pendingGLUploads--;
+                }
+                if (strongSelf->_pendingGLBytes >= totalBytes) {
+                    strongSelf->_pendingGLBytes -= totalBytes;
+                } else {
+                    strongSelf->_pendingGLBytes = 0u;
+                }
+                BOOL stale = (strongSelf->_sessionGen != gen || strongSelf->_stopRequested);
+                K93GLESFramebufferRenderer *r = strongSelf->_fbRenderer;
+                [strongSelf->_lock unlock];
+
+                if (stale || !r || !r.glesContext || r.glesContext.backgrounded) {
+                    return;
+                }
+                if (r.textureID == 0 ||
+                    r.framebufferWidth != fbW ||
+                    r.framebufferHeight != fbH ||
+                    r.pixelFormat != K93GLESPixelFormatRGBA8) {
+                    r.filterMode = lossless ? K93GLESFilterModeNearest : K93GLESFilterModeLinear;
+                    if (![r configureWithWidth:fbW height:fbH pixelFormat:K93GLESPixelFormatRGBA8]) {
+                        return;
+                    }
+                }
+                if ([r updateDirtyRect:dirtyCGRect pixels:packed.bytes stride:rowBytes]) {
+                    K93GLESContext *ctx = r.glesContext;
+                    id layerDel = ctx.layer.delegate;
+                    if (layerDel && [layerDel isKindOfClass:[K93GLESFramebufferView class]]) {
+                        [(K93GLESFramebufferView *)layerDel renderNow];
+                    } else if (ctx && !ctx.backgrounded && [ctx bindDefaultFramebuffer]) {
+                        [r renderInViewportSize:CGSizeMake((CGFloat)ctx.drawableWidth,
+                                                           (CGFloat)ctx.drawableHeight)];
+                        [ctx present];
+                    }
+                }
+            });
         }
-        (void)[r updateDirtyRect:dirtyCGRect pixels:packed.bytes stride:rowBytes];
-    });
+    }
+
+    /* Notify delegate AFTER queuing main-thread GL upload so FIFO order guarantees
+     * texture configuration & pixel upload complete before CanvasVC renders/unhides. */
+    [_lock lock];
+    BOOL stopped = _stopRequested;
+    id<K93DeskBackendDelegate> del = _delegate;
+    [_lock unlock];
+    if (!stopped && del && [del respondsToSelector:@selector(deskBackend:didReceiveDirtyRect:)]) {
+        [del deskBackend:self didReceiveDirtyRect:rect];
+    }
 }
 
 - (void)handleCoreClipboard:(const char *)utf8Text length:(size_t)len {
@@ -508,8 +588,11 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
     if (!str) {
         return;
     }
-    id<K93DeskBackendDelegate> del = self.delegate;
-    if (del && [del respondsToSelector:@selector(deskBackend:didReceiveClipboardText:)]) {
+    [_lock lock];
+    BOOL stopped = _stopRequested;
+    id<K93DeskBackendDelegate> del = _delegate;
+    [_lock unlock];
+    if (!stopped && del && [del respondsToSelector:@selector(deskBackend:didReceiveClipboardText:)]) {
         [del deskBackend:self didReceiveClipboardText:str];
     }
 }
@@ -557,10 +640,11 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
              sizeof(cfg.pinned_cert_sha256_hex),
              "%s",
              profile->cert_fingerprint_sha256);
+    bool isMacOSPreset = (profile->preset == K93_DESK_PRESET_MACOS_SCREEN_SHARING);
     cfg.shared_desktop = true;
     cfg.prefer_tls = profile->tls_enabled || hasPin;
     cfg.allow_self_signed = profile->tls_allow_tofu || hasPin;
-    cfg.allow_plain_fallback = (!hasPin && !(profile->tls_enabled && !profile->tls_allow_tofu));
+    cfg.allow_plain_fallback = (!hasPin && (!profile->tls_enabled || profile->tls_allow_tofu || isMacOSPreset));
     cfg.lossless_444 = profile->still_444_refinement;
     cfg.compress_level = 6u;
     cfg.jpeg_quality = 8u;
@@ -570,9 +654,11 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
     cfg.callbacks.on_clipboard = k93VNCCoreClipboardCB;
     cfg.callbacks.on_decode_jpeg = k93VNCBackendDecodeJPEG;
     cfg.callbacks.user_ctx = (__bridge void *)self;
+    cfg.callbacks.on_stage = k93VNCCoreStageCB;
 
     K93VNCClient *client = k93_vnc_client_create(&cfg);
     k93_vnc_backend_secure_zero(cfg.password, sizeof(cfg.password));
+    k93_vnc_backend_secure_zero(cfg.username, sizeof(cfg.username));
     if (!client) {
         if (error) {
             *error = [self makeErrorWithCode:K93DeskErrorOutOfMemory
@@ -593,12 +679,16 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
     _pendingFullRefresh = NO;
     _pendingLosslessUpdate = NO;
     _pendingResize = NO;
+    _needsFullGLResync = NO;
+    _pendingPostResizeRefresh = NO;
     _sessionGen++;
     uint64_t myGen = _sessionGen;
     _state = K93_DESK_STATE_CONNECTING;
     [_lock unlock];
 
-    [self transitionState:K93_DESK_STATE_CONNECTING message:@"Connecting to VNC host..."];
+    NSString *connectMsg = [NSString stringWithFormat:@"Connecting TCP to %s:%u...",
+                            addr, (unsigned int)port];
+    [self transitionState:K93_DESK_STATE_CONNECTING message:connectMsg];
 
     uint16_t desiredW = profile->width;
     uint16_t desiredH = profile->height;
@@ -681,7 +771,7 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
         if (!stopped) {
             const char *errCStr = k93_vnc_last_error(c);
             NSString *msg = (errCStr && errCStr[0] != '\0')
-                                ? [NSString stringWithUTF8String:errCStr]
+                                ? ([NSString stringWithUTF8String:errCStr] ?: @"VNC connection failed")
                                 : @"VNC connection failed";
             K93DeskErrorCode code = K93DeskErrorConnectionFailed;
             if (rc == K93_VNC_ERR_AUTH) {
@@ -690,6 +780,8 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
                 code = K93DeskErrorTLSFailed;
             } else if (rc == K93_VNC_ERR_TIMEOUT) {
                 code = K93DeskErrorTimeout;
+            } else if (rc == K93_VNC_ERR_UNSUPPORTED || rc == K93_VNC_ERR_PROTOCOL || rc == K93_VNC_ERR_BOUNDS) {
+                code = K93DeskErrorProtocolViolation;
             }
             [self transitionState:K93_DESK_STATE_ERROR message:msg];
             [self emitErrorCode:code message:msg];
@@ -697,34 +789,121 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
         return;
     }
 
+    /* Dispatch initial full FramebufferUpdateRequest BEFORE entering STREAMING state. */
+    int initReqRc = k93_vnc_request_update(c, false, 0u, 0u, k93_vnc_fb_width(c), k93_vnc_fb_height(c));
+    if (initReqRc != K93_VNC_OK) {
+        [_lock lock];
+        BOOL stopped = (_stopRequested || _sessionGen != gen);
+        [_lock unlock];
+        if (!stopped) {
+            const char *errCStr = k93_vnc_last_error(c);
+            NSString *msg = (errCStr && errCStr[0] != '\0')
+                                ? ([NSString stringWithUTF8String:errCStr] ?: @"Failed to request initial VNC framebuffer update")
+                                : @"Failed to request initial VNC framebuffer update";
+            K93DeskErrorCode code = (initReqRc == K93_VNC_ERR_TIMEOUT)
+                                        ? K93DeskErrorTimeout
+                                        : K93DeskErrorConnectionFailed;
+            [self transitionState:K93_DESK_STATE_ERROR message:msg];
+            [self emitErrorCode:code message:msg];
+        }
+        return;
+    }
+
+    [_lock lock];
+    BOOL cancelledBeforeStream = (_stopRequested || _sessionGen != gen || _client != c);
+    [_lock unlock];
+    if (cancelledBeforeStream) {
+        return;
+    }
+
     const char *deskName = k93_vnc_desktop_name(c);
-    NSString *readyMsg = (deskName && deskName[0] != '\0')
-                             ? [NSString stringWithFormat:@"VNC: %s", deskName]
-                             : @"VNC 4:4:4 Streaming";
+    NSString *deskNS = (deskName && deskName[0] != '\0') ? [NSString stringWithUTF8String:deskName] : nil;
+    uint16_t initW = k93_vnc_fb_width(c);
+    uint16_t initH = k93_vnc_fb_height(c);
+    NSString *readyMsg = (deskNS.length > 0)
+                             ? [NSString stringWithFormat:@"VNC: %@ (%ux%u)",
+                                deskNS, (unsigned int)initW, (unsigned int)initH]
+                             : [NSString stringWithFormat:@"VNC 4:4:4 Streaming (%ux%u)",
+                                (unsigned int)initW, (unsigned int)initH];
     [self transitionState:K93_DESK_STATE_STREAMING message:readyMsg];
 
-    (void)k93_vnc_request_update(c, false, 0u, 0u, k93_vnc_fb_width(c), k93_vnc_fb_height(c));
     if (k93_vnc_supports_extended_desktop_size(c) &&
         desiredW >= K93_DESK_MIN_FRAME_WIDTH &&
         desiredH >= K93_DESK_MIN_FRAME_HEIGHT &&
-        (desiredW != k93_vnc_fb_width(c) || desiredH != k93_vnc_fb_height(c))) {
+        (desiredW != initW || desiredH != initH)) {
         (void)k93_vnc_send_set_desktop_size(c, desiredW, desiredH);
     }
 
     uint64_t lastStatsUs = k93VNCBackendNowUs();
+    uint64_t prevFrames = 0u;
     for (;;) {
         [_lock lock];
         BOOL stop = (_stopRequested || _sessionGen != gen || _client != c);
+        BOOL doResync = (!stop && _needsFullGLResync && _pendingGLUploads <= 1);
+        if (doResync) {
+            _needsFullGLResync = NO;
+        }
         [_lock unlock];
         if (stop) {
             break;
+        }
+
+        if (doResync) {
+            const uint8_t *fbPx = k93_vnc_fb_pixels(c);
+            uint16_t fbw = k93_vnc_fb_width(c);
+            uint16_t fbh = k93_vnc_fb_height(c);
+            if (fbPx && fbw > 0u && fbh > 0u) {
+                K93DeskDirtyRect fullRect;
+                memset(&fullRect, 0, sizeof(fullRect));
+                fullRect.x = 0u;
+                fullRect.y = 0u;
+                fullRect.width = fbw;
+                fullRect.height = fbh;
+                fullRect.fb_width = fbw;
+                fullRect.fb_height = fbh;
+                fullRect.pixels = fbPx;
+                fullRect.stride_bytes = (size_t)fbw * 4u;
+                fullRect.data_len = (size_t)fbw * (size_t)fbh * 4u;
+                fullRect.pixel_format = K93_DESK_PIXFMT_RGBA8;
+                fullRect.is_full_frame = true;
+                fullRect.is_still_refinement = _still444Active ? true : false;
+                [self handleCoreDirtyRect:&fullRect];
+            }
         }
 
         [self flushOutboundCommandsOnIOQueue:c];
 
         int pr = k93_vnc_poll_message(c, 50u);
         if (pr > 0) {
-            (void)k93_vnc_request_update(c, true, 0u, 0u, k93_vnc_fb_width(c), k93_vnc_fb_height(c));
+            K93DeskSessionStats curSt;
+            k93_vnc_get_stats(c, &curSt);
+            if (curSt.frames_received > prevFrames) {
+                prevFrames = curSt.frames_received;
+                [_lock lock];
+                BOOL needNonInc = _pendingPostResizeRefresh;
+                _pendingPostResizeRefresh = NO;
+                [_lock unlock];
+                int reqRc = k93_vnc_request_update(c,
+                                                   needNonInc ? false : true,
+                                                   0u,
+                                                   0u,
+                                                   k93_vnc_fb_width(c),
+                                                   k93_vnc_fb_height(c));
+                if (reqRc != K93_VNC_OK) {
+                    [_lock lock];
+                    BOOL expectedStop = (_stopRequested || _sessionGen != gen);
+                    [_lock unlock];
+                    if (!expectedStop) {
+                        const char *errCStr = k93_vnc_last_error(c);
+                        NSString *msg = (errCStr && errCStr[0] != '\0')
+                                            ? ([NSString stringWithUTF8String:errCStr] ?: @"VNC framebuffer update request failed")
+                                            : @"VNC framebuffer update request failed";
+                        [self transitionState:K93_DESK_STATE_ERROR message:msg];
+                        [self emitErrorCode:K93DeskErrorConnectionFailed message:msg];
+                    }
+                    break;
+                }
+            }
         } else if (pr < 0) {
             [_lock lock];
             BOOL expectedStop = (_stopRequested || _sessionGen != gen);
@@ -732,13 +911,16 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
             if (!expectedStop) {
                 const char *errCStr = k93_vnc_last_error(c);
                 NSString *msg = (errCStr && errCStr[0] != '\0')
-                                    ? [NSString stringWithUTF8String:errCStr]
+                                    ? ([NSString stringWithUTF8String:errCStr] ?: @"VNC session closed")
                                     : @"VNC session closed";
                 if (pr == K93_VNC_ERR_CLOSED) {
                     [self transitionState:K93_DESK_STATE_DISCONNECTED message:msg];
                 } else {
+                    K93DeskErrorCode code = (pr == K93_VNC_ERR_TIMEOUT)
+                                                ? K93DeskErrorTimeout
+                                                : K93DeskErrorProtocolViolation;
                     [self transitionState:K93_DESK_STATE_ERROR message:msg];
-                    [self emitErrorCode:K93DeskErrorProtocolViolation message:msg];
+                    [self emitErrorCode:code message:msg];
                 }
             }
             break;
@@ -788,6 +970,8 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
         self->_pendingFullRefresh = NO;
         self->_pendingLosslessUpdate = NO;
         self->_pendingResize = NO;
+        self->_needsFullGLResync = NO;
+        self->_pendingPostResizeRefresh = NO;
         [self closeWakePipe];
         memset(&self->_cachedStats, 0, sizeof(self->_cachedStats));
         self->_cachedStats.protocol = K93_DESK_PROTO_VNC;
@@ -802,7 +986,8 @@ static void k93VNCCoreClipboardCB(const char *utf8Text, size_t len, void *userCt
         }
     };
     if (dispatch_get_specific(kK93VNCIoQueueKey) == kK93VNCIoQueueKey) {
-        cleanupBlock();
+        /* Defer client destroy until current _ioQueue worker frame unwinds (zero UAF). */
+        dispatch_async(_ioQueue, cleanupBlock);
     } else {
         dispatch_sync(_ioQueue, cleanupBlock);
     }

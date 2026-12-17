@@ -3,7 +3,7 @@
 
 /*
  * K93DeskHostStore.h
- * K93Desk v1.0.0 - Pure-C99 JSON-Backed Host Profiles & Global Settings Store
+ * K93Desk v1.1.0 - Pure-C99 JSON-Backed Host Profiles & Global Settings Store
  *
  * Backed by K93JSON (yyjson) and crash-safe k93_atomic_write_file (0600 mode).
  * Zero ObjC/UIKit dependencies; compiles cleanly under host clang & gcc -std=c99.
@@ -37,6 +37,22 @@ void k93_desk_host_store_clear(K93DeskHostStore *store);
 
 /* Populate sample quick-start preset profiles if store is currently empty. */
 int  k93_desk_host_store_seed_defaults(K93DeskHostStore *store);
+
+/*
+ * Sanitize a user-entered host endpoint or URI into a clean host/IP token.
+ * Strips leading/trailing ASCII whitespace, known URI schemes case-insensitively
+ * (vnc://, rdp://, moonlight://, rustdesk://, k93beam://, http://, https://),
+ * optional userinfo@ prefix, and trailing /path, ?query, or #fragment.
+ * Supports IPv6 [addr]:port and host:port: if an explicit valid port (1..65535)
+ * is present and out_port != NULL, writes it to *out_port; if no explicit port
+ * is present, leaves *out_port unchanged. Rejects malformed/out-of-range ports.
+ * Safe for in-place use (raw_input == out_host).
+ * Returns 0 on valid non-empty sanitized host, -1 on invalid/empty input.
+ */
+int  k93_desk_sanitize_host_endpoint(const char *raw_input,
+                                     char *out_host,
+                                     size_t out_host_cap,
+                                     uint16_t *out_port);
 
 /* Sanitize & clamp numeric fields and guarantee NUL-termination of strings. */
 void k93_desk_host_profile_clamp(K93DeskHostProfile *profile);

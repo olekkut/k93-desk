@@ -52,7 +52,7 @@ static void test_protocol_helpers_and_presets(void) {
     /* Foundation-Sunshine Wired USB loopback override */
     K93DeskHostProfile fs;
     k93_desk_host_profile_init_preset(&fs, K93_DESK_PRESET_FOUNDATION_SUNSHINE);
-    strncpy(fs.address, "192.168.1.99", sizeof(fs.address) - 1u);
+    strncpy(fs.address, "192.0.2.99", sizeof(fs.address) - 1u);
     TEST_ASSERT(fs.wired_usb_loopback == true, "Foundation-Sunshine enables wired_usb_loopback");
     TEST_ASSERT(strcmp(k93_desk_effective_host_address(&fs), "127.0.0.1") == 0,
                 "wired_usb_loopback overrides effective address to 127.0.0.1");
@@ -60,8 +60,22 @@ static void test_protocol_helpers_and_presets(void) {
                 "wired_usb_loopback effective port");
 
     fs.wired_usb_loopback = false;
-    TEST_ASSERT(strcmp(k93_desk_effective_host_address(&fs), "192.168.1.99") == 0,
+    TEST_ASSERT(strcmp(k93_desk_effective_host_address(&fs), "192.0.2.99") == 0,
                 "non-USB returns configured host address");
+
+    /* macOS Screen Sharing preset v1.1.0 defaults (VNC 5900, ARD/plain allowed, 4:4:4 enabled) */
+    K93DeskHostProfile mac_prof;
+    k93_desk_host_profile_init_preset(&mac_prof, K93_DESK_PRESET_MACOS_SCREEN_SHARING);
+    TEST_ASSERT(mac_prof.protocol == K93_DESK_PROTO_VNC,
+                "macOS Screen Sharing preset uses VNC protocol");
+    TEST_ASSERT(mac_prof.port == 5900u,
+                "macOS Screen Sharing preset defaults to port 5900");
+    TEST_ASSERT(mac_prof.tls_enabled == false,
+                "macOS Screen Sharing preset sets tls_enabled=false for ARD/VNCAuth on 5900");
+    TEST_ASSERT(mac_prof.still_444_refinement == true,
+                "macOS Screen Sharing preset enables still_444_refinement");
+    TEST_ASSERT(mac_prof.audio_enabled == false,
+                "macOS Screen Sharing preset disables audio");
 
     /* Out-of-range preset safely falls back */
     K93DeskHostProfile fallback;
@@ -177,7 +191,7 @@ static void test_host_store_crud_and_persistence(void) {
     TEST_ASSERT(k93_desk_host_profile_validate(&bad, err_buf, sizeof(err_buf)) != 0, "rejects empty name/addr");
 
     strncpy(bad.name, "Bad MAC Host", sizeof(bad.name) - 1u);
-    strncpy(bad.address, "192.168.1.20", sizeof(bad.address) - 1u);
+    strncpy(bad.address, "198.51.100.20", sizeof(bad.address) - 1u);
     strncpy(bad.mac_address, "ZZ:ZZ:ZZ:ZZ:ZZ:ZZ", sizeof(bad.mac_address) - 1u);
     TEST_ASSERT(k93_desk_host_profile_validate(&bad, err_buf, sizeof(err_buf)) != 0, "rejects invalid MAC");
 
@@ -189,6 +203,172 @@ static void test_host_store_crud_and_persistence(void) {
     /* Clear store */
     k93_desk_host_store_clear(&st);
     TEST_ASSERT(k93_desk_host_store_count(&st) == 0u, "clear empties store");
+}
+
+static void test_host_endpoint_sanitizer(void) {
+    char host[K93_DESK_HOST_ADDR_MAX];
+    uint16_t port = 0u;
+
+    /* vnc://192.0.2.111/ -> 192.0.2.111, port unchanged */
+    port = 5900u;
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("vnc://192.0.2.111/", host, sizeof(host), &port) == 0 &&
+                strcmp(host, "192.0.2.111") == 0 && port == 5900u,
+                "sanitize vnc://192.0.2.111/ keeps default port 5900");
+
+    /* rdp://10.0.0.5:3390/ -> 10.0.0.5, port 3390 */
+    port = 3389u;
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("rdp://10.0.0.5:3390/", host, sizeof(host), &port) == 0 &&
+                strcmp(host, "10.0.0.5") == 0 && port == 3390u,
+                "sanitize rdp://10.0.0.5:3390/ extracts port 3390");
+
+    /* Leading/trailing whitespace + uppercase scheme + path */
+    port = 5900u;
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("  VNC://mac.local:5901/display  ", host, sizeof(host), &port) == 0 &&
+                strcmp(host, "mac.local") == 0 && port == 5901u,
+                "sanitize whitespace + uppercase VNC://mac.local:5901/display");
+
+    /* moonlight:// without explicit port */
+    port = 47989u;
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("moonlight://198.51.100.10", host, sizeof(host), &port) == 0 &&
+                strcmp(host, "198.51.100.10") == 0 && port == 47989u,
+                "sanitize moonlight://198.51.100.10 preserves port");
+
+    /* rustdesk:// with port + trailing slash */
+    port = 21116u;
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("rustdesk://203.0.113.7:21118/", host, sizeof(host), &port) == 0 &&
+                strcmp(host, "203.0.113.7") == 0 && port == 21118u,
+                "sanitize rustdesk://203.0.113.7:21118/ extracts port 21118");
+
+    /* k93beam:// loopback with port */
+    port = 0u;
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("k93beam://127.0.0.1:49300", host, sizeof(host), &port) == 0 &&
+                strcmp(host, "127.0.0.1") == 0 && port == 49300u,
+                "sanitize k93beam://127.0.0.1:49300 extracts port 49300");
+
+    /* http:// and https:// with query/fragment and userinfo@ */
+    port = 80u;
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("http://192.0.2.10:8080/ui?foo=1#top", host, sizeof(host), &port) == 0 &&
+                strcmp(host, "192.0.2.10") == 0 && port == 8080u,
+                "sanitize http:// with path/query/fragment");
+    port = 5900u;
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("vnc://testuser@192.0.2.55:5902/", host, sizeof(host), &port) == 0 &&
+                strcmp(host, "192.0.2.55") == 0 && port == 5902u,
+                "sanitize strips optional userinfo@ prefix");
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("https://198.51.100.25/", host, sizeof(host), NULL) == 0 &&
+                strcmp(host, "198.51.100.25") == 0,
+                "sanitize accepts NULL out_port");
+
+    /* Invalid / malformed inputs return -1 */
+    port = 5900u;
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("", host, sizeof(host), &port) == -1,
+                "sanitize rejects empty string");
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("   ", host, sizeof(host), &port) == -1,
+                "sanitize rejects whitespace-only string");
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("vnc://", host, sizeof(host), &port) == -1,
+                "sanitize rejects bare scheme vnc://");
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("vnc:///", host, sizeof(host), &port) == -1,
+                "sanitize rejects scheme with only slash");
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("host:99999", host, sizeof(host), &port) == -1,
+                "sanitize rejects port > 65535");
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("host:0", host, sizeof(host), &port) == -1,
+                "sanitize rejects port 0");
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint("host:abc", host, sizeof(host), &port) == -1,
+                "sanitize rejects non-numeric port");
+    TEST_ASSERT(k93_desk_sanitize_host_endpoint(NULL, host, sizeof(host), &port) == -1,
+                "sanitize rejects NULL input");
+
+    /* Verify HostStore upsert automatically sanitizes raw URIs & extracts port */
+    K93DeskHostStore st;
+    k93_desk_host_store_init(&st);
+    K93DeskHostProfile mac;
+    k93_desk_host_profile_init_preset(&mac, K93_DESK_PRESET_MACOS_SCREEN_SHARING);
+    strncpy(mac.name, "Studio Mac", sizeof(mac.name) - 1u);
+    strncpy(mac.address, "vnc://192.0.2.111/", sizeof(mac.address) - 1u);
+    char id1[K93_DESK_HOST_ID_MAX];
+    TEST_ASSERT(k93_desk_host_store_upsert(&st, &mac, id1, sizeof(id1)) == 0,
+                "upsert macOS host with vnc:// URI succeeds");
+    const K93DeskHostProfile *p1 = k93_desk_host_store_find(&st, id1);
+    TEST_ASSERT(p1 != NULL && strcmp(p1->address, "192.0.2.111") == 0 && p1->port == 5900u,
+                "upsert sanitized vnc://192.0.2.111/ to 192.0.2.111:5900");
+
+    K93DeskHostProfile rdp;
+    k93_desk_host_profile_init_preset(&rdp, K93_DESK_PRESET_WINDOWS_RDP);
+    strncpy(rdp.name, "Lab RDP", sizeof(rdp.name) - 1u);
+    strncpy(rdp.address, "rdp://10.0.0.5:3390/", sizeof(rdp.address) - 1u);
+    char id2[K93_DESK_HOST_ID_MAX];
+    TEST_ASSERT(k93_desk_host_store_upsert(&st, &rdp, id2, sizeof(id2)) == 0,
+                "upsert RDP host with rdp://host:port/ URI succeeds");
+    const K93DeskHostProfile *p2 = k93_desk_host_store_find(&st, id2);
+    TEST_ASSERT(p2 != NULL && strcmp(p2->address, "10.0.0.5") == 0 && p2->port == 3390u,
+                "upsert sanitized rdp://10.0.0.5:3390/ to 10.0.0.5:3390");
+
+    /* In-place aliasing, IPv6 brackets, bare IPv6, control chars & exact-fit cap */
+    {
+        char inplace[64];
+        snprintf(inplace, sizeof(inplace), "vnc://192.0.2.88:5901/");
+        port = 5900u;
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint(inplace, inplace, sizeof(inplace), &port) == 0 &&
+                    strcmp(inplace, "192.0.2.88") == 0 && port == 5901u,
+                    "sanitize handles in-place aliasing raw_input == out_host");
+
+        snprintf(inplace, sizeof(inplace), "vnc:///");
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint(inplace, inplace, sizeof(inplace), &port) == -1 &&
+                    strcmp(inplace, "vnc:///") == 0,
+                    "sanitize in-place aliasing fails cleanly while preserving raw input");
+        host[0] = 'X'; host[1] = '\0';
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint("vnc:///", host, sizeof(host), &port) == -1 &&
+                    host[0] == '\0',
+                    "sanitize non-aliased failure clears out_host");
+
+        port = 5900u;
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint("[2001:db8::1]:5902", host, sizeof(host), &port) == 0 &&
+                    strcmp(host, "2001:db8::1") == 0 && port == 5902u,
+                    "sanitize parses bracketed IPv6 with port");
+
+        port = 5900u;
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint("vnc://[fe80::1%en0]:5903/", host, sizeof(host), &port) == 0 &&
+                    strcmp(host, "fe80::1%en0") == 0 && port == 5903u,
+                    "sanitize parses bracketed IPv6 with zone ID");
+
+        port = 5900u;
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint("::1", host, sizeof(host), &port) == 0 &&
+                    strcmp(host, "::1") == 0 && port == 5900u,
+                    "sanitize accepts bare IPv6 ::1 without mangling port");
+
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint("[::1]bad", host, sizeof(host), &port) == -1 &&
+                    k93_desk_sanitize_host_endpoint("[::1", host, sizeof(host), &port) == -1 &&
+                    k93_desk_sanitize_host_endpoint("[]", host, sizeof(host), &port) == -1,
+                    "sanitize rejects malformed IPv6 bracket inputs");
+
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint("192.0.2.1\x01", host, sizeof(host), &port) == -1 &&
+                    k93_desk_sanitize_host_endpoint("192.0.2.1 5900", host, sizeof(host), &port) == -1,
+                    "sanitize rejects control chars and embedded whitespace");
+
+        char tight[12]; /* "192.0.2.111" is 11 chars + NUL = 12 */
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint("vnc://192.0.2.111/", tight, sizeof(tight), NULL) == 0 &&
+                    strcmp(tight, "192.0.2.111") == 0,
+                    "sanitize succeeds on exact-fit out_host_cap");
+        TEST_ASSERT(k93_desk_sanitize_host_endpoint("vnc://192.0.2.111/", tight, 11u, NULL) == -1,
+                    "sanitize rejects out_host_cap too small by 1 byte");
+
+        /* Verify clamp scrubs stripped userinfo:secret@ bytes past NUL terminator */
+        K93DeskHostProfile scrub_p;
+        k93_desk_host_profile_init_preset(&scrub_p, K93_DESK_PRESET_MACOS_SCREEN_SHARING);
+        snprintf(scrub_p.name, sizeof(scrub_p.name), "ScrubCheck");
+        snprintf(scrub_p.address, sizeof(scrub_p.address), "vnc://alice:SuperSecret99@192.0.2.44:5900/");
+        k93_desk_host_profile_clamp(&scrub_p);
+        TEST_ASSERT(strcmp(scrub_p.address, "192.0.2.44") == 0,
+                    "clamp strips userinfo:secret@ from profile.address");
+        int found_residual = 0;
+        for (size_t bi = strlen(scrub_p.address); bi < sizeof(scrub_p.address); bi++) {
+            if (scrub_p.address[bi] != '\0') {
+                found_residual = 1;
+                break;
+            }
+        }
+        TEST_ASSERT(found_residual == 0,
+                    "clamp zeroes all residual bytes past NUL in profile.address");
+    }
 }
 
 static void test_wol_parse_build_and_loopback_udp(void) {
@@ -261,6 +441,7 @@ static void test_wol_parse_build_and_loopback_udp(void) {
 int main(void) {
     test_protocol_helpers_and_presets();
     test_host_store_crud_and_persistence();
+    test_host_endpoint_sanitizer();
     test_wol_parse_build_and_loopback_udp();
 
     printf("test_desk_core: passed=%d failed=%d\n", g_passed, g_failed);

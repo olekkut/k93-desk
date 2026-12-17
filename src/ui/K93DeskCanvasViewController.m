@@ -26,6 +26,14 @@
 }
 @end
 
+static void k93_desk_canvas_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0u) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0u) {
+        *p++ = 0u;
+    }
+}
+
 static UIButton *k93_desk_canvas_make_tool_button(NSString *title,
                                                   NSString * _Nullable iconName,
                                                   K93Theme *theme,
@@ -117,13 +125,34 @@ static void k93_desk_map_function_key(NSInteger fIndex,
 @property (nonatomic, strong) UIView *videoContainerView;
 @property (nonatomic, strong) UIView *trackpadCursorView;
 
-/* Standby card shown when no session or test pattern is active */
+/* Standby card shown when no session, error, or test pattern is active */
 @property (nonatomic, strong) UIView *standbyCard;
 @property (nonatomic, strong) UIImageView *standbyBgView;
 @property (nonatomic, strong) UILabel *standbyTitleLabel;
 @property (nonatomic, strong) UILabel *standbyDetailLabel;
 @property (nonatomic, strong) UIButton *openHostsButton;
 @property (nonatomic, strong) UIButton *testPatternButton;
+
+/* Connecting / Pairing / Reconnecting progress card */
+@property (nonatomic, strong) UIView *connectingCard;
+@property (nonatomic, strong) UIImageView *connectingBgView;
+@property (nonatomic, strong) K93StatusBadgeView *connectingBadge;
+@property (nonatomic, strong) UIActivityIndicatorView *connectingSpinner;
+@property (nonatomic, strong) UILabel *connectingTitleLabel;
+@property (nonatomic, strong) UILabel *connectingStageLabel;
+@property (nonatomic, strong) UIButton *connectingCancelButton;
+
+/* Connection Error card with exact reason, recent log, Retry / Edit Host / Back to Hosts */
+@property (nonatomic, strong) UIView *errorCard;
+@property (nonatomic, strong) UIImageView *errorBgView;
+@property (nonatomic, strong) K93StatusBadgeView *errorBadge;
+@property (nonatomic, strong) UILabel *errorTitleLabel;
+@property (nonatomic, strong) UILabel *errorReasonLabel;
+@property (nonatomic, strong) UIView *errorLogContainer;
+@property (nonatomic, strong) UILabel *errorLogLabel;
+@property (nonatomic, strong) UIButton *errorRetryButton;
+@property (nonatomic, strong) UIButton *errorEditHostButton;
+@property (nonatomic, strong) UIButton *errorBackHostsButton;
 
 /* Live Stats HUD */
 @property (nonatomic, strong) UIView *hudCard;
@@ -299,8 +328,10 @@ static void k93_desk_map_function_key(NSInteger fIndex,
     self.trackpadCursorView.hidden = YES;
     [self.stageView addSubview:self.trackpadCursorView];
 
-    /* Standby welcome card */
+    /* Standby, Connecting, and Error overlay cards */
     [self buildStandbyCard];
+    [self buildConnectingCard];
+    [self buildErrorCard];
 
     /* Live Stats HUD */
     [self buildStatsHUD];
@@ -356,7 +387,7 @@ static void k93_desk_map_function_key(NSInteger fIndex,
     self.standbyDetailLabel.font = [UIFont systemFontOfSize:13.5f];
     self.standbyDetailLabel.textAlignment = NSTextAlignmentCenter;
     self.standbyDetailLabel.numberOfLines = 0;
-    self.standbyDetailLabel.text = @"Dual Hardware Pipeline Ready:\nApple A5 VideoToolbox H.264 + PowerVR SGX543MP2 4:4:4 Dirty-Rect Surface.\nConnect a saved host or launch a 1024x768 1x calibration pattern.";
+    self.standbyDetailLabel.text = @"Dual Hardware Pipeline Standby:\nApple A5 VideoToolbox H.264 + PowerVR SGX543MP2 4:4:4 Surface.\nConnect a saved host from Hosts, or run an offline local GPU test.";
     self.standbyDetailLabel.textColor = self.theme.secondaryOnGlassColor;
     [self.standbyCard addSubview:self.standbyDetailLabel];
 
@@ -364,9 +395,110 @@ static void k93_desk_map_function_key(NSInteger fIndex,
     [self.openHostsButton addTarget:self action:@selector(handleOpenHostsTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.standbyCard addSubview:self.openHostsButton];
 
-    self.testPatternButton = k93_desk_canvas_make_tool_button(@"4:4:4 Test Pattern", @"grid", self.theme, NO);
+    self.testPatternButton = k93_desk_canvas_make_tool_button(@"Local GPU Test Pattern", @"grid", self.theme, NO);
     [self.testPatternButton addTarget:self action:@selector(handleTestPatternTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.standbyCard addSubview:self.testPatternButton];
+}
+
+- (void)buildConnectingCard {
+    self.connectingCard = [[UIView alloc] initWithFrame:CGRectZero];
+    self.connectingCard.opaque = NO;
+    self.connectingCard.hidden = YES;
+    [self.view addSubview:self.connectingCard];
+
+    self.connectingBgView = [[UIImageView alloc] initWithImage:[K93GlassAssetFactory sheetCardImageForTheme:self.theme]];
+    self.connectingBgView.userInteractionEnabled = NO;
+    [self.connectingCard addSubview:self.connectingBgView];
+
+    self.connectingBadge = [[K93StatusBadgeView alloc] initWithText:@"CONNECTING"
+                                                              level:K93SemanticLevelInfo
+                                                              theme:self.theme];
+    [self.connectingCard addSubview:self.connectingBadge];
+
+    UIActivityIndicatorViewStyle spinStyle = self.theme.isDark
+        ? UIActivityIndicatorViewStyleWhiteLarge
+        : UIActivityIndicatorViewStyleGray;
+    self.connectingSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:spinStyle];
+    self.connectingSpinner.hidesWhenStopped = YES;
+    [self.connectingCard addSubview:self.connectingSpinner];
+
+    self.connectingTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.connectingTitleLabel.font = [UIFont boldSystemFontOfSize:17.5f];
+    self.connectingTitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.connectingTitleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.connectingTitleLabel.text = @"Connecting...";
+    self.connectingTitleLabel.textColor = self.theme.primaryOnGlassColor;
+    [self.connectingCard addSubview:self.connectingTitleLabel];
+
+    self.connectingStageLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.connectingStageLabel.font = [UIFont systemFontOfSize:13.5f];
+    self.connectingStageLabel.textAlignment = NSTextAlignmentCenter;
+    self.connectingStageLabel.numberOfLines = 3;
+    self.connectingStageLabel.text = @"Opening TCP connection and protocol handshake...";
+    self.connectingStageLabel.textColor = self.theme.secondaryOnGlassColor;
+    [self.connectingCard addSubview:self.connectingStageLabel];
+
+    self.connectingCancelButton = k93_desk_canvas_make_tool_button(@"Cancel", @"close", self.theme, YES);
+    [self.connectingCancelButton addTarget:self action:@selector(handleCancelConnectingTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.connectingCard addSubview:self.connectingCancelButton];
+}
+
+- (void)buildErrorCard {
+    self.errorCard = [[UIView alloc] initWithFrame:CGRectZero];
+    self.errorCard.opaque = NO;
+    self.errorCard.hidden = YES;
+    [self.view addSubview:self.errorCard];
+
+    self.errorBgView = [[UIImageView alloc] initWithImage:[K93GlassAssetFactory sheetCardImageForTheme:self.theme]];
+    self.errorBgView.userInteractionEnabled = NO;
+    [self.errorCard addSubview:self.errorBgView];
+
+    self.errorBadge = [[K93StatusBadgeView alloc] initWithText:@"CONNECTION FAILED"
+                                                         level:K93SemanticLevelDanger
+                                                         theme:self.theme];
+    [self.errorCard addSubview:self.errorBadge];
+
+    self.errorTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.errorTitleLabel.font = [UIFont boldSystemFontOfSize:17.0f];
+    self.errorTitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.errorTitleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.errorTitleLabel.text = @"Connection Failed";
+    self.errorTitleLabel.textColor = self.theme.primaryOnGlassColor;
+    [self.errorCard addSubview:self.errorTitleLabel];
+
+    self.errorReasonLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.errorReasonLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:14.0f]
+                              ?: [UIFont boldSystemFontOfSize:14.0f];
+    self.errorReasonLabel.textAlignment = NSTextAlignmentCenter;
+    self.errorReasonLabel.numberOfLines = 3;
+    self.errorReasonLabel.textColor = self.theme.destructiveOnGlassColor;
+    [self.errorCard addSubview:self.errorReasonLabel];
+
+    self.errorLogContainer = [[UIView alloc] initWithFrame:CGRectZero];
+    self.errorLogContainer.backgroundColor = self.theme.codeBackgroundColor;
+    self.errorLogContainer.layer.borderColor = self.theme.hairlineColor.CGColor;
+    self.errorLogContainer.layer.borderWidth = 1.0f;
+    self.errorLogContainer.hidden = YES;
+    [self.errorCard addSubview:self.errorLogContainer];
+
+    self.errorLogLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.errorLogLabel.font = [UIFont fontWithName:@"Menlo" size:10.5f] ?: [UIFont systemFontOfSize:10.5f];
+    self.errorLogLabel.textColor = self.theme.codeTextColor;
+    self.errorLogLabel.numberOfLines = 4;
+    self.errorLogLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.errorLogContainer addSubview:self.errorLogLabel];
+
+    self.errorRetryButton = k93_desk_canvas_make_tool_button(@"Retry", @"refresh", self.theme, NO);
+    [self.errorRetryButton addTarget:self action:@selector(handleRetryTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.errorCard addSubview:self.errorRetryButton];
+
+    self.errorEditHostButton = k93_desk_canvas_make_tool_button(@"Edit Host", @"sliders", self.theme, NO);
+    [self.errorEditHostButton addTarget:self action:@selector(handleEditFailedHostTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.errorCard addSubview:self.errorEditHostButton];
+
+    self.errorBackHostsButton = k93_desk_canvas_make_tool_button(@"Back to Hosts", @"server", self.theme, NO);
+    [self.errorBackHostsButton addTarget:self action:@selector(handleBackToHostsTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.errorCard addSubview:self.errorBackHostsButton];
 }
 
 - (void)buildStatsHUD {
@@ -548,6 +680,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return NO;
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self updateVisualState];
+    [self refreshStatsHUD];
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self startStatsTimer];
@@ -606,7 +744,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (self.showingGLES444Surface && self.glesConfigured) {
         [self.framebufferView renderNow];
     }
-    if (self.sessionManager.hasActiveSession) {
+    if (self.sessionManager.isStreaming) {
         [self.sessionManager requestKeyframe];
     }
     [self startStatsTimer];
@@ -614,6 +752,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 - (void)handleSessionStateNotification:(NSNotification *)note {
     (void)note;
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf handleSessionStateNotification:nil];
+        });
+        return;
+    }
     [self updateVisualState];
     [self refreshStatsHUD];
 }
@@ -651,25 +796,72 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CGPoint cursorPt = [self viewPointFromDesktopPoint:self.virtualCursor];
     self.trackpadCursorView.center = cursorPt;
 
+    /* Top offset below floating shell tab bar (or near top in kiosk mode) */
+    CGFloat safeTop = self.kioskFullscreen ? 12.0f : (self.topContentInset + 6.0f);
+
     /* Standby center card */
-    CGFloat cardW = MIN(520.0f, w - 48.0f);
-    CGFloat cardH = 210.0f;
+    CGFloat cardW = MIN(540.0f, w - 48.0f);
+    CGFloat cardH = 216.0f;
     self.standbyCard.frame = CGRectMake(floorf((float)((w - cardW) * 0.5f)),
-                                        floorf((float)((h - cardH) * 0.5f)),
+                                        floorf((float)MAX(safeTop + 44.0f, (h - cardH) * 0.5f)),
                                         cardW,
                                         cardH);
     self.standbyBgView.frame = self.standbyCard.bounds;
     self.standbyTitleLabel.frame = CGRectMake(20.0f, 22.0f, cardW - 40.0f, 26.0f);
     self.standbyDetailLabel.frame = CGRectMake(24.0f, 54.0f, cardW - 48.0f, 76.0f);
-    CGFloat sBtnW = 166.0f;
+    CGFloat hostsBtnW = 152.0f;
+    CGFloat patternBtnW = 216.0f;
     CGFloat sBtnH = 38.0f;
     CGFloat sGap = 14.0f;
-    CGFloat sStartX = floorf((float)((cardW - (sBtnW * 2.0f + sGap)) * 0.5f));
-    self.openHostsButton.frame = CGRectMake(sStartX, cardH - 54.0f, sBtnW, sBtnH);
-    self.testPatternButton.frame = CGRectMake(sStartX + sBtnW + sGap, cardH - 54.0f, sBtnW, sBtnH);
+    CGFloat sStartX = floorf((float)((cardW - (hostsBtnW + patternBtnW + sGap)) * 0.5f));
+    self.openHostsButton.frame = CGRectMake(sStartX, cardH - 54.0f, hostsBtnW, sBtnH);
+    self.testPatternButton.frame = CGRectMake(sStartX + hostsBtnW + sGap, cardH - 54.0f, patternBtnW, sBtnH);
 
-    /* Top offset below floating shell tab bar (or near top in kiosk mode) */
-    CGFloat safeTop = self.kioskFullscreen ? 12.0f : (self.topContentInset + 6.0f);
+    /* Connecting specular progress card */
+    CGFloat connW = MIN(520.0f, w - 48.0f);
+    CGFloat connH = 232.0f;
+    self.connectingCard.frame = CGRectMake(floorf((float)((w - connW) * 0.5f)),
+                                           floorf((float)MAX(safeTop + 44.0f, (h - connH) * 0.5f)),
+                                           connW,
+                                           connH);
+    self.connectingBgView.frame = self.connectingCard.bounds;
+    CGSize cBadgeSz = [self.connectingBadge sizeThatFits:CGSizeMake(220.0f, 24.0f)];
+    CGFloat cBadgeW = ceilf((float)MAX(cBadgeSz.width, 110.0f));
+    self.connectingBadge.frame = CGRectMake(floorf((float)((connW - cBadgeW) * 0.5f)), 20.0f, cBadgeW, 24.0f);
+    self.connectingSpinner.center = CGPointMake(floorf((float)(connW * 0.5f)), 70.0f);
+    self.connectingTitleLabel.frame = CGRectMake(20.0f, 94.0f, connW - 40.0f, 24.0f);
+    self.connectingStageLabel.frame = CGRectMake(24.0f, 122.0f, connW - 48.0f, 44.0f);
+    CGFloat cancelBtnW = 156.0f;
+    self.connectingCancelButton.frame = CGRectMake(floorf((float)((connW - cancelBtnW) * 0.5f)),
+                                                   connH - 54.0f,
+                                                   cancelBtnW,
+                                                   38.0f);
+
+    /* Error card with exact reason + optional recent connection log */
+    BOOL showLogBox = !self.errorLogContainer.hidden;
+    CGFloat errW = MIN(560.0f, w - 48.0f);
+    CGFloat errH = showLogBox ? 324.0f : 236.0f;
+    self.errorCard.frame = CGRectMake(floorf((float)((w - errW) * 0.5f)),
+                                      floorf((float)MAX(safeTop + 42.0f, (h - errH) * 0.5f)),
+                                      errW,
+                                      errH);
+    self.errorBgView.frame = self.errorCard.bounds;
+    CGSize eBadgeSz = [self.errorBadge sizeThatFits:CGSizeMake(220.0f, 24.0f)];
+    CGFloat eBadgeW = ceilf((float)MAX(eBadgeSz.width, 136.0f));
+    self.errorBadge.frame = CGRectMake(floorf((float)((errW - eBadgeW) * 0.5f)), 18.0f, eBadgeW, 24.0f);
+    self.errorTitleLabel.frame = CGRectMake(20.0f, 48.0f, errW - 40.0f, 24.0f);
+    self.errorReasonLabel.frame = CGRectMake(24.0f, 76.0f, errW - 48.0f, 56.0f);
+    if (showLogBox) {
+        self.errorLogContainer.frame = CGRectMake(20.0f, 138.0f, errW - 40.0f, 114.0f);
+        self.errorLogLabel.frame = CGRectMake(10.0f, 6.0f, errW - 60.0f, 102.0f);
+    }
+    CGFloat eBtnGap = 10.0f;
+    CGFloat eBtnPad = 20.0f;
+    CGFloat eBtnW = floorf((float)((errW - eBtnPad * 2.0f - eBtnGap * 2.0f) / 3.0f));
+    CGFloat eBtnY = errH - 54.0f;
+    self.errorRetryButton.frame = CGRectMake(eBtnPad, eBtnY, eBtnW, 38.0f);
+    self.errorEditHostButton.frame = CGRectMake(eBtnPad + eBtnW + eBtnGap, eBtnY, eBtnW, 38.0f);
+    self.errorBackHostsButton.frame = CGRectMake(errW - eBtnPad - eBtnW, eBtnY, eBtnW, 38.0f);
 
     /* Live Stats HUD (top-left pill) */
     CGFloat hudH = 34.0f;
@@ -756,20 +948,116 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)updateVisualState {
-    BOOL hasSession = self.sessionManager.hasActiveSession;
-    BOOL showStage = hasSession || self.syntheticPatternActive;
-    self.standbyCard.hidden = showStage;
+    BOOL isStreaming = self.sessionManager.isStreaming;
+    BOOL isConnecting = self.sessionManager.isConnecting;
+    K93DeskConnectionState state = self.sessionManager.connectionState;
+    NSString *lastErr = self.sessionManager.lastErrorMessage;
+
+    if (isConnecting || isStreaming) {
+        /* Never leave the local test pattern visible when a real connection is in progress or live. */
+        self.syntheticPatternActive = NO;
+    }
+
+    BOOL showError = (!isStreaming && !isConnecting && !self.syntheticPatternActive &&
+                      (state == K93_DESK_STATE_ERROR || lastErr.length > 0));
+    BOOL showStage = isStreaming || self.syntheticPatternActive;
+
+    self.connectingCard.hidden = !isConnecting;
+    self.errorCard.hidden = !showError;
+    self.standbyCard.hidden = (showStage || isConnecting || showError);
     self.videoContainerView.hidden = (!showStage || self.showingGLES444Surface);
     self.framebufferView.hidden = (!showStage || !self.showingGLES444Surface);
     self.trackpadCursorView.hidden = (!showStage || !self.trackpadMode);
     self.hudCard.hidden = !self.statsHUDVisible;
     self.accessoryBar.hidden = !self.virtualKeyboardVisible;
 
+    if (isConnecting) {
+        if (!self.connectingSpinner.isAnimating) {
+            [self.connectingSpinner startAnimating];
+        }
+        NSString *pName = [NSString stringWithUTF8String:k93_desk_protocol_name(self.sessionManager.activeProtocol)];
+        NSString *stageTag = @"CONNECTING";
+        if (state == K93_DESK_STATE_PAIRING) {
+            stageTag = @"PAIRING";
+        } else if (state == K93_DESK_STATE_RECONNECTING) {
+            stageTag = @"RECONNECTING";
+        }
+        self.connectingBadge.text = [NSString stringWithFormat:@"%@ %@", pName, stageTag];
+        self.connectingBadge.level = K93SemanticLevelInfo;
+        [self.connectingBadge applyTheme:self.theme];
+
+        K93DeskHostProfile prof;
+        BOOL gotProf = [self.sessionManager getActiveProfile:&prof] ||
+                       [self.sessionManager getLastAttemptedProfile:&prof];
+        if (gotProf) {
+            const char *effAddr = k93_desk_effective_host_address(&prof);
+            uint16_t effPort = k93_desk_effective_host_port(&prof);
+            NSString *addr = (effAddr && effAddr[0] != '\0') ? [NSString stringWithUTF8String:effAddr] : @"host";
+            self.connectingTitleLabel.text = [NSString stringWithFormat:@"Connecting to %@:%u...",
+                                              addr, (unsigned)effPort];
+            k93_desk_canvas_secure_zero(&prof, sizeof(prof));
+        } else {
+            self.connectingTitleLabel.text = [NSString stringWithFormat:@"Connecting (%@)...", pName];
+        }
+
+        NSString *stageMsg = self.sessionManager.statusMessage;
+        self.connectingStageLabel.text = stageMsg.length > 0
+            ? stageMsg
+            : @"Opening TCP socket and protocol handshake...";
+    } else if (self.connectingSpinner.isAnimating) {
+        [self.connectingSpinner stopAnimating];
+    }
+
+    if (showError) {
+        self.errorBadge.text = @"CONNECTION FAILED";
+        self.errorBadge.level = K93SemanticLevelDanger;
+        [self.errorBadge applyTheme:self.theme];
+
+        K93DeskHostProfile lastProf;
+        BOOL gotLast = [self.sessionManager getLastAttemptedProfile:&lastProf];
+        if (gotLast) {
+            const char *effAddr = k93_desk_effective_host_address(&lastProf);
+            uint16_t effPort = k93_desk_effective_host_port(&lastProf);
+            NSString *addr = (effAddr && effAddr[0] != '\0') ? [NSString stringWithUTF8String:effAddr] : @"host";
+            NSString *name = (lastProf.name[0] != '\0') ? [NSString stringWithUTF8String:lastProf.name] : addr;
+            self.errorTitleLabel.text = [NSString stringWithFormat:@"%@ (%@:%u)",
+                                         name, addr, (unsigned)effPort];
+            self.errorRetryButton.enabled = YES;
+            self.errorRetryButton.alpha = 1.0f;
+            self.errorEditHostButton.enabled = (lastProf.id[0] != '\0');
+            self.errorEditHostButton.alpha = self.errorEditHostButton.enabled ? 1.0f : 0.45f;
+            k93_desk_canvas_secure_zero(&lastProf, sizeof(lastProf));
+        } else {
+            self.errorTitleLabel.text = @"Connection Failed";
+            self.errorRetryButton.enabled = NO;
+            self.errorRetryButton.alpha = 0.45f;
+            self.errorEditHostButton.enabled = NO;
+            self.errorEditHostButton.alpha = 0.45f;
+        }
+
+        self.errorReasonLabel.text = lastErr.length > 0
+            ? lastErr
+            : @"Unable to establish remote desktop connection.";
+
+        NSArray<NSString *> *logs = self.sessionManager.recentConnectionLog;
+        if (logs.count > 0) {
+            NSUInteger startIdx = (logs.count > 4) ? (logs.count - 4) : 0;
+            NSArray<NSString *> *tail = [logs subarrayWithRange:NSMakeRange(startIdx, logs.count - startIdx)];
+            self.errorLogLabel.text = [tail componentsJoinedByString:@"\n"];
+            self.errorLogContainer.hidden = NO;
+        } else {
+            self.errorLogLabel.text = @"";
+            self.errorLogContainer.hidden = YES;
+        }
+    }
+
     [self.touchModeButton setTitle:(self.trackpadMode ? @"Trackpad" : @"Direct") forState:UIControlStateNormal];
     [self.still444Button setTitle:(self.showingGLES444Surface ? @"4:4:4 ON" : @"4:4:4") forState:UIControlStateNormal];
     [self.kioskButton setTitle:(self.kioskFullscreen ? @"Exit Kiosk" : @"Kiosk") forState:UIControlStateNormal];
-    self.disconnectButton.enabled = showStage;
-    self.disconnectButton.alpha = showStage ? 1.0f : 0.45f;
+    [self.disconnectButton setTitle:(isConnecting ? @"Cancel" : @"End") forState:UIControlStateNormal];
+    BOOL canEnd = showStage || isConnecting;
+    self.disconnectButton.enabled = canEnd;
+    self.disconnectButton.alpha = canEnd ? 1.0f : 0.45f;
 
     [self.view setNeedsLayout];
 }
@@ -780,9 +1068,26 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!self.isViewLoaded) return;
     [self.accessoryBar applyTheme:theme];
 
-    self.standbyBgView.image = [K93GlassAssetFactory sheetCardImageForTheme:theme];
+    UIImage *sheetImg = [K93GlassAssetFactory sheetCardImageForTheme:theme];
+    self.standbyBgView.image = sheetImg;
     self.standbyTitleLabel.textColor = theme.primaryOnGlassColor;
     self.standbyDetailLabel.textColor = theme.secondaryOnGlassColor;
+
+    self.connectingBgView.image = sheetImg;
+    [self.connectingBadge applyTheme:theme];
+    self.connectingSpinner.activityIndicatorViewStyle = theme.isDark
+        ? UIActivityIndicatorViewStyleWhiteLarge
+        : UIActivityIndicatorViewStyleGray;
+    self.connectingTitleLabel.textColor = theme.primaryOnGlassColor;
+    self.connectingStageLabel.textColor = theme.secondaryOnGlassColor;
+
+    self.errorBgView.image = sheetImg;
+    [self.errorBadge applyTheme:theme];
+    self.errorTitleLabel.textColor = theme.primaryOnGlassColor;
+    self.errorReasonLabel.textColor = theme.destructiveOnGlassColor;
+    self.errorLogContainer.backgroundColor = theme.codeBackgroundColor;
+    self.errorLogContainer.layer.borderColor = theme.hairlineColor.CGColor;
+    self.errorLogLabel.textColor = theme.codeTextColor;
 
     self.hudBgView.image = [K93GlassAssetFactory capsulePillImageForTheme:theme];
     self.hudLabel.textColor = theme.primaryOnGlassColor;
@@ -792,15 +1097,32 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UIImage *pill = [K93GlassAssetFactory pillImageForTheme:theme];
     NSArray<UIButton *> *normalBtns = @[
         self.openHostsButton, self.testPatternButton,
+        self.errorRetryButton, self.errorEditHostButton, self.errorBackHostsButton,
         self.collapseButton, self.still444Button, self.touchModeButton,
         self.keyboardButton, self.kioskButton, self.idrResetButton, self.hudToggleButton
     ];
-    for (UIButton *b in normalBtns) {
+    NSArray<NSString *> *normalIcons = @[
+        @"server", @"grid",
+        @"refresh", @"sliders", @"server",
+        @"sliders", @"code", @"spark",
+        @"keyboard", @"fullscreen", @"refresh", @"info"
+    ];
+    for (NSUInteger i = 0; i < normalBtns.count; i++) {
+        UIButton *b = normalBtns[i];
         [b setBackgroundImage:pill forState:UIControlStateNormal];
         [b setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
+        [b setImage:[K93GlassAssetFactory vectorIconNamed:normalIcons[i] size:13.0f color:theme.accentOnGlassColor]
+           forState:UIControlStateNormal];
     }
     [self.disconnectButton setBackgroundImage:pill forState:UIControlStateNormal];
     [self.disconnectButton setTitleColor:theme.destructiveOnGlassColor forState:UIControlStateNormal];
+    [self.disconnectButton setImage:[K93GlassAssetFactory vectorIconNamed:@"stop" size:13.0f color:theme.destructiveOnGlassColor]
+                           forState:UIControlStateNormal];
+
+    [self.connectingCancelButton setBackgroundImage:pill forState:UIControlStateNormal];
+    [self.connectingCancelButton setTitleColor:theme.destructiveOnGlassColor forState:UIControlStateNormal];
+    [self.connectingCancelButton setImage:[K93GlassAssetFactory vectorIconNamed:@"close" size:13.0f color:theme.destructiveOnGlassColor]
+                                 forState:UIControlStateNormal];
 }
 
 - (void)refreshStatsHUD {
@@ -810,18 +1132,28 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     K93MemoryCoordinator *mc = [K93MemoryCoordinator sharedCoordinator];
     double rssMB = (double)[mc currentRSSBytes] / (1024.0 * 1024.0);
 
-    if (self.sessionManager.hasActiveSession) {
+    if (self.sessionManager.isStreaming) {
         NSString *protoName = [NSString stringWithUTF8String:k93_desk_protocol_name(st.protocol)];
         NSString *modeTag = st.is_still_444 ? @"4:4:4" : (st.using_h264 ? @"H.264" : @"RGBA");
         self.hudModeBadge.text = [NSString stringWithFormat:@"%@ %@", protoName, modeTag];
-        self.hudModeBadge.level = (st.state == K93_DESK_STATE_STREAMING) ? K93SemanticLevelSuccess : K93SemanticLevelInfo;
+        self.hudModeBadge.level = K93SemanticLevelSuccess;
         double mbps = (double)st.bitrate_kbps / 1000.0;
         self.hudLabel.text = [NSString stringWithFormat:@"%.0f fps | %.1f Mbps | %.0f ms | %.1f MB RSS",
                               st.fps, mbps, st.rtt_ms, rssMB];
+    } else if (self.sessionManager.isConnecting) {
+        NSString *protoName = [NSString stringWithUTF8String:k93_desk_protocol_name(self.sessionManager.activeProtocol)];
+        self.hudModeBadge.text = [NSString stringWithFormat:@"%@ CONNECTING", protoName];
+        self.hudModeBadge.level = K93SemanticLevelInfo;
+        self.hudLabel.text = [NSString stringWithFormat:@"Handshaking... | %.1f MB RSS", rssMB];
     } else if (self.syntheticPatternActive) {
-        self.hudModeBadge.text = @"GLES2 4:4:4";
-        self.hudModeBadge.level = K93SemanticLevelSuccess;
-        self.hudLabel.text = [NSString stringWithFormat:@"60 fps | 1024x768 1:1 | 0 ms | %.1f MB RSS", rssMB];
+        self.hudModeBadge.text = @"LOCAL TEST 4:4:4";
+        self.hudModeBadge.level = K93SemanticLevelInfo;
+        self.hudLabel.text = [NSString stringWithFormat:@"Local GPU Pattern | 1024x768 1:1 | %.1f MB RSS", rssMB];
+    } else if (self.sessionManager.connectionState == K93_DESK_STATE_ERROR ||
+               self.sessionManager.lastErrorMessage.length > 0) {
+        self.hudModeBadge.text = @"ERROR";
+        self.hudModeBadge.level = K93SemanticLevelDanger;
+        self.hudLabel.text = [NSString stringWithFormat:@"Disconnected | %.1f MB RSS", rssMB];
     } else {
         self.hudModeBadge.text = @"STANDBY";
         self.hudModeBadge.level = K93SemanticLevelNeutral;
@@ -893,6 +1225,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)handleSingleTap:(UITapGestureRecognizer *)gr {
+    if (!self.sessionManager.isStreaming) return;
     CGPoint dpt = self.trackpadMode ? self.virtualCursor : [self desktopPointFromViewPoint:[gr locationInView:self.stageView]];
     [self sendPointerMoveAbs:dpt buttonMask:0u];
     [self sendPointerButton:K93_DESK_BTN_LEFT atDesktopPoint:dpt pressed:YES];
@@ -900,6 +1233,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)handleDoubleTap:(UITapGestureRecognizer *)gr {
+    if (!self.sessionManager.isStreaming) return;
     CGPoint dpt = self.trackpadMode ? self.virtualCursor : [self desktopPointFromViewPoint:[gr locationInView:self.stageView]];
     [self sendPointerMoveAbs:dpt buttonMask:0u];
     for (int i = 0; i < 2; i++) {
@@ -909,6 +1243,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)handleTwoFingerTap:(UITapGestureRecognizer *)gr {
+    if (!self.sessionManager.isStreaming) return;
     CGPoint dpt = self.trackpadMode ? self.virtualCursor : [self desktopPointFromViewPoint:[gr locationInView:self.stageView]];
     [self sendPointerMoveAbs:dpt buttonMask:0u];
     [self sendPointerButton:K93_DESK_BTN_RIGHT atDesktopPoint:dpt pressed:YES];
@@ -916,6 +1251,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)handleLongPress:(UILongPressGestureRecognizer *)gr {
+    if (!self.sessionManager.isStreaming) return;
     if (gr.state != UIGestureRecognizerStateBegan) return;
     CGPoint dpt = self.trackpadMode ? self.virtualCursor : [self desktopPointFromViewPoint:[gr locationInView:self.stageView]];
     [self sendPointerMoveAbs:dpt buttonMask:0u];
@@ -928,6 +1264,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [gr setTranslation:CGPointZero inView:self.stageView];
 
     if (self.trackpadMode) {
+        if (!self.sessionManager.isStreaming) return;
         CGFloat accel = 1.35f;
         int32_t dx = (int32_t)lrintf((float)(delta.x * accel));
         int32_t dy = (int32_t)lrintf((float)(delta.y * accel));
@@ -970,6 +1307,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return;
     }
 
+    if (!self.sessionManager.isStreaming) return;
     CGPoint dpt = [self desktopPointFromViewPoint:[gr locationInView:self.stageView]];
     if (gr.state == UIGestureRecognizerStateBegan) {
         [self sendPointerMoveAbs:dpt buttonMask:K93_DESK_BTN_LEFT];
@@ -982,6 +1320,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)handleTwoFingerScroll:(UIPanGestureRecognizer *)gr {
+    if (!self.sessionManager.isStreaming) return;
     CGPoint delta = [gr translationInView:self.stageView];
     [gr setTranslation:CGPointZero inView:self.stageView];
     long rwy = lrintf((float)(delta.y * 0.25f));
@@ -1147,7 +1486,7 @@ replacementString:(NSString *)string {
 
 - (void)handleStill444ToggleTapped {
     BOOL target = !self.showingGLES444Surface;
-    if (self.sessionManager.hasActiveSession) {
+    if (self.sessionManager.isStreaming) {
         NSError *err = nil;
         BOOL ok = [self.sessionManager toggleStill444Mode:target error:&err];
         if (!ok && err && self.onSessionStateMessage) {
@@ -1161,8 +1500,8 @@ replacementString:(NSString *)string {
     } else if (self.syntheticPatternActive) {
         self.showingGLES444Surface = YES;
         [self.framebufferView renderNow];
-    } else {
-        [self renderSynthetic444TestPattern];
+    } else if (self.onSessionStateMessage) {
+        self.onSessionStateMessage(@"Connect to a host first to toggle 4:4:4 mode", @"info");
     }
     [self updateVisualState];
     [self refreshStatsHUD];
@@ -1191,7 +1530,7 @@ replacementString:(NSString *)string {
 
 - (void)handleIDRResetTapped {
     [self resetZoomAndPan];
-    if (self.sessionManager.hasActiveSession) {
+    if (self.sessionManager.isStreaming) {
         [self.sessionManager requestKeyframe];
     }
     if (self.onSessionStateMessage) {
@@ -1205,6 +1544,7 @@ replacementString:(NSString *)string {
 }
 
 - (void)handleDisconnectTapped {
+    BOOL wasConnecting = self.sessionManager.isConnecting;
     self.syntheticPatternActive = NO;
     self.showingGLES444Surface = NO;
     if (self.sessionManager.hasActiveSession) {
@@ -1215,6 +1555,66 @@ replacementString:(NSString *)string {
     [self resetZoomAndPan];
     [self updateVisualState];
     [self refreshStatsHUD];
+    if (wasConnecting && self.onSessionStateMessage) {
+        self.onSessionStateMessage(@"Connection cancelled", @"stop");
+    }
+}
+
+- (void)handleCancelConnectingTapped {
+    [self handleDisconnectTapped];
+}
+
+- (void)handleRetryTapped {
+    K93DeskHostProfile lastProf;
+    if (![self.sessionManager getLastAttemptedProfile:&lastProf]) {
+        if (self.onRequestOpenHostsTab) {
+            self.onRequestOpenHostsTab();
+        }
+        return;
+    }
+    self.syntheticPatternActive = NO;
+    [self.sessionManager clearLastError];
+    NSError *err = nil;
+    BOOL ok = [self.sessionManager connectToHost:&lastProf error:&err];
+    k93_desk_canvas_secure_zero(&lastProf, sizeof(lastProf));
+    if (!ok) {
+        [K93AlertSheetController presentNoticeFrom:self
+                                             title:@"Retry Failed"
+                                           message:(err.localizedDescription ?: @"Unable to start remote session")
+                                           okTitle:@"OK"
+                                             theme:self.theme
+                                        completion:nil];
+    }
+    [self updateVisualState];
+    [self refreshStatsHUD];
+}
+
+- (void)handleEditFailedHostTapped {
+    K93DeskHostProfile lastProf;
+    NSString *hostId = nil;
+    if ([self.sessionManager getLastAttemptedProfile:&lastProf]) {
+        if (lastProf.id[0] != '\0') {
+            hostId = [NSString stringWithUTF8String:lastProf.id];
+        }
+        k93_desk_canvas_secure_zero(&lastProf, sizeof(lastProf));
+    }
+    [self.sessionManager clearLastError];
+    [self updateVisualState];
+    [self refreshStatsHUD];
+    if (self.onRequestEditHost) {
+        self.onRequestEditHost(hostId);
+    } else if (self.onRequestOpenHostsTab) {
+        self.onRequestOpenHostsTab();
+    }
+}
+
+- (void)handleBackToHostsTapped {
+    [self.sessionManager clearLastError];
+    [self updateVisualState];
+    [self refreshStatsHUD];
+    if (self.onRequestOpenHostsTab) {
+        self.onRequestOpenHostsTab();
+    }
 }
 
 - (void)handleOpenHostsTapped {
@@ -1238,19 +1638,48 @@ replacementString:(NSString *)string {
     dispatch_async(dispatch_get_main_queue(), ^{
         K93DeskCanvasViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
-        if (state == K93_DESK_STATE_STREAMING) {
+        if (state == K93_DESK_STATE_CONNECTING ||
+            state == K93_DESK_STATE_PAIRING ||
+            state == K93_DESK_STATE_RECONNECTING) {
+            /* Never auto-show the synthetic test pattern while connecting. */
+            strongSelf.syntheticPatternActive = NO;
+            strongSelf.showingGLES444Surface = NO;
+        } else if (state == K93_DESK_STATE_STREAMING) {
             strongSelf.syntheticPatternActive = NO;
             if (protocol == K93_DESK_PROTO_VNC) {
                 strongSelf.showingGLES444Surface = YES;
             }
+        } else if (state == K93_DESK_STATE_ERROR) {
+            strongSelf.syntheticPatternActive = NO;
+            strongSelf.showingGLES444Surface = NO;
+            [strongSelf.h264Decoder flush];
+            [strongSelf.audioEngine stopAll];
         } else if (state == K93_DESK_STATE_DISCONNECTED) {
             strongSelf.showingGLES444Surface = strongSelf.syntheticPatternActive;
         }
         [strongSelf updateVisualState];
         [strongSelf refreshStatsHUD];
-        if (message.length > 0 && strongSelf.onSessionStateMessage) {
+        if (message.length > 0 && strongSelf.onSessionStateMessage &&
+            (state == K93_DESK_STATE_STREAMING || state == K93_DESK_STATE_ERROR)) {
             strongSelf.onSessionStateMessage(message, (state == K93_DESK_STATE_ERROR) ? @"warning" : @"network");
         }
+    });
+}
+
+- (void)sessionManager:(K93DeskSessionManager *)manager
+     didEncounterError:(NSError *)error {
+    (void)manager;
+    (void)error;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        K93DeskCanvasViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.syntheticPatternActive = NO;
+        strongSelf.showingGLES444Surface = NO;
+        [strongSelf.h264Decoder flush];
+        [strongSelf.audioEngine stopAll];
+        [strongSelf updateVisualState];
+        [strongSelf refreshStatsHUD];
     });
 }
 

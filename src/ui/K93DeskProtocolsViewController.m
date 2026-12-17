@@ -89,7 +89,11 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
     }
 }
 
-- (void)updateActive:(BOOL)active enabled:(BOOL)enabled iconName:(NSString *)iconName theme:(K93Theme *)theme {
+- (void)updateStreaming:(BOOL)isStreaming
+             connecting:(BOOL)isConnecting
+                enabled:(BOOL)enabled
+               iconName:(NSString *)iconName
+                  theme:(K93Theme *)theme {
     self.bgView.image = [K93GlassAssetFactory cardImageForTheme:theme];
     self.iconView.image = [K93GlassAssetFactory vectorIconNamed:iconName size:18.0f color:theme.accentOnGlassColor];
     self.titleLabel.textColor = theme.primaryOnGlassColor;
@@ -99,12 +103,15 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
         [self.toggleSwitch setOn:enabled animated:NO];
     }
 
-    if (active) {
-        self.statusBadge.text = @"ACTIVE";
+    if (isStreaming) {
+        self.statusBadge.text = @"LIVE";
         self.statusBadge.level = K93SemanticLevelSuccess;
+    } else if (isConnecting) {
+        self.statusBadge.text = @"CONNECTING";
+        self.statusBadge.level = K93SemanticLevelInfo;
     } else if (enabled) {
         self.statusBadge.text = @"STANDBY 0 KB";
-        self.statusBadge.level = K93SemanticLevelInfo;
+        self.statusBadge.level = K93SemanticLevelNeutral;
     } else {
         self.statusBadge.text = @"DISABLED";
         self.statusBadge.level = K93SemanticLevelWarning;
@@ -176,6 +183,13 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
 @property (nonatomic, strong) UILabel *tofuLabel;
 @property (nonatomic, strong) UISwitch *tofuSwitch;
 @property (nonatomic, strong) UILabel *tlsInfoLabel;
+
+@property (nonatomic, strong) UILabel *logHeaderLabel;
+@property (nonatomic, strong) UIView *logCard;
+@property (nonatomic, strong) UIImageView *logBgView;
+@property (nonatomic, strong) UILabel *logStatusLabel;
+@property (nonatomic, strong) UIView *logTextBox;
+@property (nonatomic, strong) UILabel *logBodyLabel;
 @end
 
 @implementation K93DeskProtocolsViewController {
@@ -235,7 +249,7 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
         case K93_DESK_PROTO_RDP:
             return @"RDPGFX AVC420 H.264 + Fast-Path Bitmaps + DISP Resize (Windows, macrdp, ClawTank, hypr-rdp)";
         case K93_DESK_PROTO_VNC:
-            return @"Lossless 4:4:4 RFB 3.8 + VeNCrypt TLS (wayvnc, Pi-KVM, TigerVNC, macOS Screen Sharing)";
+            return @"RFB 3.8/3.889 + Apple ARD Type 30 + Hextile/ZRLE/Tight + VeNCrypt TLS (macOS Screen Sharing, wayvnc, Pi-KVM, TigerVNC)";
         case K93_DESK_PROTO_RUSTDESK:
             return @"Self-Hosted hbbs/hbbr + Direct LAN TCP 21118 (H.264-only VideoFrame.h264s)";
         case K93_DESK_PROTO_BEAM:
@@ -369,10 +383,49 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
         [self.settingsCard addSubview:v];
     }
 
+    /* Recent Connection Diagnostics card */
+    self.logHeaderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.logHeaderLabel.font = [UIFont boldSystemFontOfSize:13.0f];
+    self.logHeaderLabel.text = @"RECENT CONNECTION DIAGNOSTICS (CREDENTIALS NEVER LOGGED)";
+    self.logHeaderLabel.textColor = self.theme.secondaryOnGlassColor;
+    [self.scrollView addSubview:self.logHeaderLabel];
+
+    self.logCard = [[UIView alloc] initWithFrame:CGRectZero];
+    self.logCard.opaque = NO;
+    [self.scrollView addSubview:self.logCard];
+
+    self.logBgView = [[UIImageView alloc] initWithImage:[K93GlassAssetFactory cardImageForTheme:self.theme]];
+    self.logBgView.userInteractionEnabled = NO;
+    [self.logCard addSubview:self.logBgView];
+
+    self.logStatusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.logStatusLabel.font = [UIFont boldSystemFontOfSize:12.5f];
+    self.logStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.logStatusLabel.textColor = self.theme.secondaryOnGlassColor;
+    [self.logCard addSubview:self.logStatusLabel];
+
+    self.logTextBox = [[UIView alloc] initWithFrame:CGRectZero];
+    self.logTextBox.backgroundColor = self.theme.codeBackgroundColor;
+    self.logTextBox.layer.borderColor = self.theme.hairlineColor.CGColor;
+    self.logTextBox.layer.borderWidth = 1.0f;
+    [self.logCard addSubview:self.logTextBox];
+
+    self.logBodyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.logBodyLabel.font = [UIFont fontWithName:@"Menlo" size:11.0f] ?: [UIFont systemFontOfSize:11.0f];
+    self.logBodyLabel.numberOfLines = 8;
+    self.logBodyLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.logBodyLabel.textColor = self.theme.codeTextColor;
+    [self.logTextBox addSubview:self.logBodyLabel];
+
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserver:self selector:@selector(handleExternalChange:) name:K93PluginRegistryDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(handleExternalChange:) name:K93DeskSessionDidChangeStateNotification object:nil];
 
+    [self refreshState];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
     [self refreshState];
 }
 
@@ -408,21 +461,54 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
     if (!self.isViewLoaded) return;
 
     NSInteger enabledCount = 0;
-    BOOL hasActive = self.sessionManager.hasActiveSession;
+    BOOL isStreaming = self.sessionManager.isStreaming;
+    BOOL isConnecting = self.sessionManager.isConnecting;
     K93DeskProtocolKind activeProto = self.sessionManager.activeProtocol;
 
     for (NSUInteger i = 0; i < self.protocolRows.count; i++) {
         K93DeskProtocolKind kind = (K93DeskProtocolKind)i;
         BOOL en = [self.sessionManager isProtocolEnabled:kind];
         if (en) enabledCount++;
-        BOOL isAct = hasActive && (activeProto == kind);
+        BOOL rowStreaming = isStreaming && (activeProto == kind);
+        BOOL rowConnecting = isConnecting && (activeProto == kind);
         NSString *icon = [K93DeskProtocolsViewController iconNameForProtocol:kind];
-        [self.protocolRows[i] updateActive:isAct enabled:en iconName:icon theme:self.theme];
+        [self.protocolRows[i] updateStreaming:rowStreaming
+                                   connecting:rowConnecting
+                                      enabled:en
+                                     iconName:icon
+                                        theme:self.theme];
     }
 
-    NSString *activeName = hasActive ? [NSString stringWithUTF8String:k93_desk_protocol_name(activeProto)] : @"None (Idle)";
-    self.bannerSummaryLabel.text = [NSString stringWithFormat:@"Active: %@ | Enabled: %ld/5 | Inactive Engines: 0 KB RAM / 0%% CPU",
-                                    activeName, (long)enabledCount];
+    NSString *statusSummary = @"Active: None (Idle)";
+    if (isStreaming) {
+        statusSummary = [NSString stringWithFormat:@"Active: %s (LIVE)", k93_desk_protocol_name(activeProto)];
+    } else if (isConnecting) {
+        statusSummary = [NSString stringWithFormat:@"Connecting: %s...", k93_desk_protocol_name(activeProto)];
+    }
+    self.bannerSummaryLabel.text = [NSString stringWithFormat:@"%@ | Enabled: %ld/5 | Inactive Engines: 0 KB RAM / 0%% CPU",
+                                    statusSummary, (long)enabledCount];
+
+    NSString *lastErr = self.sessionManager.lastErrorMessage;
+    NSString *stageMsg = self.sessionManager.statusMessage;
+    if (lastErr.length > 0) {
+        self.logStatusLabel.text = [NSString stringWithFormat:@"Last Error: %@", lastErr];
+        self.logStatusLabel.textColor = self.theme.destructiveOnGlassColor;
+    } else if (stageMsg.length > 0) {
+        self.logStatusLabel.text = [NSString stringWithFormat:@"Status: %@", stageMsg];
+        self.logStatusLabel.textColor = self.theme.primaryOnGlassColor;
+    } else {
+        self.logStatusLabel.text = @"Status: Idle (No recent connection errors)";
+        self.logStatusLabel.textColor = self.theme.secondaryOnGlassColor;
+    }
+
+    NSArray<NSString *> *logs = self.sessionManager.recentConnectionLog;
+    if (logs.count > 0) {
+        NSUInteger startIdx = (logs.count > 8) ? (logs.count - 8) : 0;
+        NSArray<NSString *> *tail = [logs subarrayWithRange:NSMakeRange(startIdx, logs.count - startIdx)];
+        self.logBodyLabel.text = [tail componentsJoinedByString:@"\n"];
+    } else {
+        self.logBodyLabel.text = @"Connect to a host to record timestamped TCP, TLS, and authentication stages.";
+    }
 
     K93DeskGlobalSettings *st = [self settingsPtr];
     [self.resButton setTitle:[NSString stringWithFormat:@"%ux%u", (unsigned)st->default_width, (unsigned)st->default_height]
@@ -511,7 +597,20 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
 
     self.tlsInfoLabel.frame = CGRectMake(sPad, sy + 6.0f, cardW - sPad * 2.0f, 20.0f);
 
-    y += settingsH + 24.0f;
+    y += settingsH + 16.0f;
+
+    /* Recent Connection Diagnostics card */
+    self.logHeaderLabel.frame = CGRectMake(pad + 4.0f, y, cardW - 8.0f, 18.0f);
+    y += 22.0f;
+
+    CGFloat logCardH = 166.0f;
+    self.logCard.frame = CGRectMake(pad, y, cardW, logCardH);
+    self.logBgView.frame = self.logCard.bounds;
+    self.logStatusLabel.frame = CGRectMake(sPad, 12.0f, cardW - sPad * 2.0f, 18.0f);
+    self.logTextBox.frame = CGRectMake(sPad, 36.0f, cardW - sPad * 2.0f, logCardH - 50.0f);
+    self.logBodyLabel.frame = CGRectMake(10.0f, 6.0f, CGRectGetWidth(self.logTextBox.bounds) - 20.0f, CGRectGetHeight(self.logTextBox.bounds) - 12.0f);
+
+    y += logCardH + 24.0f;
     self.scrollView.contentSize = CGSizeMake(w, MAX(h, y));
 }
 
@@ -530,6 +629,12 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
     self.settingsHeaderLabel.textColor = theme.secondaryOnGlassColor;
     self.settingsBgView.image = [K93GlassAssetFactory cardImageForTheme:theme];
     self.tlsInfoLabel.textColor = theme.secondaryOnGlassColor;
+
+    self.logHeaderLabel.textColor = theme.secondaryOnGlassColor;
+    self.logBgView.image = [K93GlassAssetFactory cardImageForTheme:theme];
+    self.logTextBox.backgroundColor = theme.codeBackgroundColor;
+    self.logTextBox.layer.borderColor = theme.hairlineColor.CGColor;
+    self.logBodyLabel.textColor = theme.codeTextColor;
 
     UIImage *pill = [K93GlassAssetFactory pillImageForTheme:theme];
     NSArray<UIButton *> *btns = @[self.resetDefaultsButton, self.resButton, self.fpsButton, self.bitrateButton];

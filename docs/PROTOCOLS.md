@@ -1,4 +1,4 @@
-# K93Desk v1.0.0 Protocol & Host Setup Guide
+# K93Desk v1.1.0 Protocol & Host Setup Guide
 
 This guide covers host configuration, port requirements, virtual display tuning, and Apple A5 (`armv7`, iOS 8.4.1, 1024x768 1x) optimization for all five K93Desk protocol engines.
 
@@ -18,7 +18,7 @@ Regardless of protocol, follow these rules for razor-sharp visuals and locked 60
 | :--- | :--- | :--- | :--- | :--- |
 | **Moonlight / GameStream** | TCP 47984 (HTTPS), 47989 (HTTP), 48010 (RTSP); UDP 47998-48000 | H.264 8-bit SDR (`K93H264Decoder`) | TLS 1.2/1.3 (Mbed TLS 3.6.8) + PIN cert pairing | Vibepollo, Foundation-Sunshine, Sunshine/Apollo, Wolf |
 | **Microsoft RDP / IronRDP** | TCP 3389 | RDPGFX AVC420 H.264 + Fast-Path Bitmaps (`K93H264Decoder` + `K93GLESFramebufferRenderer`) | TLS 1.2/1.3 + NLA/CredSSP (TOFU/LAN cert pinning) | Windows RDP, `macrdp`, `ClawTank`, `hypr-rdp`, `waydesk`, `wayshare` |
-| **VNC / RFB 3.8** | TCP 5900 | Lossless 4:4:4 Raw/CopyRect/RRE/Zlib/ZRLE/Tight (`K93GLESFramebufferRenderer`) | VeNCrypt TLS (Mbed TLS 3.6.8) or VNCAuth DES | `wayvnc`, Pi-KVM, TigerVNC, macOS Screen Sharing |
+| **VNC / RFB 3.8 / 3.889** | TCP 5900 | Lossless 4:4:4 Raw/CopyRect/RRE/Hextile/Zlib/ZRLE/Tight (`K93GLESFramebufferRenderer`) | Apple ARD Type 30 (DH + MD5 + AES-128-ECB), VeNCrypt TLS (Mbed TLS 3.6.8), or VNCAuth DES | `wayvnc`, Pi-KVM, TigerVNC, macOS Screen Sharing |
 | **RustDesk OSS** | TCP 21116 (`hbbs`), 21117 (`hbbr`), 21118 (Direct LAN) | H.264-only `VideoFrame.h264s` (`K93H264Decoder`) | Session stream cipher + password hash auth | RustDesk OSS, SubnetDesk Direct LAN |
 | **K93Beam LAN** | TCP/UDP 49300 | H.264 motion + 250 ms Zlib BGRA 4:4:4 still tiles (dual pipeline) | HMAC-SHA256 token + optional Mbed TLS 3.6.8 | K93Beam LAN |
 
@@ -74,9 +74,9 @@ Self-signed LAN RDP certificates are common on Windows, `macrdp`, and Wayland ho
 
 ---
 
-## Mode 3: Lossless 4:4:4 VNC / RFB 3.8
+## Mode 3: Lossless 4:4:4 VNC / RFB 3.8 & macOS Screen Sharing (RFB 3.889)
 
-K93Desk renders RFB 3.8 dirty rectangles (`Raw`, `CopyRect`, `RRE`, `Zlib`, `ZRLE`, `Tight`) directly onto a persistent 1024x768 RGBA8 OpenGL ES 2.0 texture using `glTexSubImage2D`. With 4:4:4 chroma fidelity and nearest-neighbor 1:1 pixel mapping, small 8-10 pt monospace text is as sharp as a native display.
+K93Desk renders RFB 3.8 / 3.889 dirty rectangles (`Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `ZRLE`, `Tight`) directly onto a persistent 1024x768 RGBA8 OpenGL ES 2.0 texture using `glTexSubImage2D`. After `ServerInit`, K93Desk explicitly negotiates 32-bit RGBA8888 via `SetPixelFormat` while accurately converting arbitrary server pixel formats (including macOS 32bpp BGRA/BGRX, 16bpp RGB565, and 8bpp formats). With 4:4:4 chroma fidelity and nearest-neighbor 1:1 pixel mapping, small 8-10 pt monospace text is as sharp as a native display.
 
 ### 3.1 Linux Wayland (`any1/wayvnc`)
 1. On Sway, Hyprland, or other wlroots compositors, create a `1024x768` headless output if desired:
@@ -92,10 +92,15 @@ K93Desk renders RFB 3.8 dirty rectangles (`Raw`, `CopyRect`, `RRE`, `Zlib`, `ZRL
 - **Pi-KVM:** Enable the built-in VNC server (`kvmd-vnc` on port `5900`) and authenticate with VNCAuth or VeNCrypt TLS.
 - **TigerVNC (`x0vncserver` / `Xvnc`):** Start a native `1024x768` session (`Xvnc :2 -geometry 1024x768 -depth 24 -SecurityTypes TLSVnc,VncAuth`) and connect on port `5902`.
 
-### 3.3 macOS Built-In Screen Sharing
-1. Enable **System Settings -> General -> Sharing -> Screen Sharing**.
-2. Click the info icon and enable **VNC viewers may control screen with password** (RFB 3.8 VNCAuth).
-3. Connect from K93Desk on TCP `5900` using the **macOS Screen Sharing** preset.
+### 3.3 macOS Built-In Screen Sharing (`RFB 003.889` + Apple ARD Security Type 30 + Hextile)
+K93Desk v1.1.0 natively supports macOS Screen Sharing's `RFB 003.889` handshake, **Apple Remote Desktop (ARD) Security Type 30**, and **Hextile (encoding 5)** tiles without requiring legacy VNC-only workarounds:
+
+1. On the Mac, enable **System Settings -> General -> Sharing -> Screen Sharing** (listens on TCP `5900`).
+2. In K93Desk, tap the **macOS Screen Sharing** preset chip (defaults to VNC, port `5900`, `tls_enabled = false`, lossless 4:4:4 enabled).
+3. Enter the Mac's hostname, IP address, or paste a macOS Screen Sharing URI such as `vnc://192.0.2.111/` or `vnc://mac.local:5900/`; K93Desk's endpoint sanitizer (`k93_desk_sanitize_host_endpoint`) automatically strips the scheme and trailing slash and extracts any explicit `:port`.
+4. Immediately after saving the host, K93Desk opens the **Host Credentials** sheet so you can enter your macOS account username and password in one uninterrupted flow.
+5. During connection, K93Desk parses the Mac's `RFB 003.889` greeting, negotiates `RFB 003.008` and Security Type `30` (Apple ARD), performs the Diffie-Hellman (`g^x mod p`) exchange, derives the 128-bit key via `MD5(shared_secret)`, encrypts the 128-byte `[username[64] | password[64]]` credential block with AES-128-ECB (via Mbed TLS `mbedtls_mpi` and `mbedtls_aes_crypt_ecb` on device, securely wiping ephemeral DH private keys, shared secret, AES key, and plaintext buffer immediately), and renders incoming `Hextile`, `Raw`, `CopyRect`, `Zlib`, `ZRLE`, and `Tight` updates directly on the OpenGL ES 2.0 4:4:4 canvas.
+6. Legacy VNCAuth (Security Type `2`) remains supported if **VNC viewers may control screen with password** is enabled instead of macOS user login.
 
 ### 3.4 Crisp 4:4:4 Companion Mode
 Any H.264 host profile (Moonlight, RDP, RustDesk) can specify an optional **VNC Companion Port** (for example `5900`). Tap the **4:4:4** pill in the Monitor canvas toolbar to switch cleanly from H.264 streaming to lossless VNC on the same host when reading dense code or spreadsheets, then tap again to return to 60-FPS H.264.
@@ -142,6 +147,16 @@ K93Beam is K93Desk's custom ultra-lean wire protocol (`K93BM1` magic, 24-byte he
 5. In K93Desk, add a host with the **K93Beam LAN** preset, enter the host IP, port `49300`, and matching auth token, and tap **Connect**.
 
 ---
+
+## Endpoint URI Sanitization, Credentials Flow & Honest Connection State
+
+- **Automatic URI Sanitization (`k93_desk_sanitize_host_endpoint`):** You may paste full URIs directly into the Host Address field (for example `vnc://192.0.2.111/`, `rdp://10.0.0.5:3390/`, `moonlight://198.51.100.10`, `rustdesk://203.0.113.7:21118/`, or `k93beam://127.0.0.1:49300`). K93Desk strips leading/trailing whitespace, URI schemes (`vnc://`, `rdp://`, `moonlight://`, `rustdesk://`, `k93beam://`, `http://`, `https://`), optional `userinfo@`, and trailing `/path`, and automatically extracts explicit `:port` overrides while preserving preset default ports when no port is present.
+- **Streamlined Credentials Flow:** Creating a new credential-backed host (macOS Screen Sharing, VNC, RDP, or RustDesk) immediately presents the **Host Credentials** sheet (Username + Password with Skip/Save) so authentication details are ready on the first connection attempt. Credentials are never logged to the connection log or disk debug logs.
+- **Honest Connection State Machine (Zero Fake LIVE States):** Across all 5 backends, K93Desk strictly distinguishes `CONNECTING` from `STREAMING`:
+  - While connecting, the top status pill shows `<PROTO> CONNECTING...`, the host card shows a blue `CONNECTING` badge with a `Cancel` action, and the Monitor tab displays a specular progress card with live handshake stages (for example `"Connecting TCP to host:5900..."`, `"RFB 3.889 handshake..."`, `"Authenticating (Apple ARD Type 30)..."`).
+  - The green `LIVE` badge and `<PROTO> LIVE` status pill appear **only** after the real socket connection, protocol handshake, and authentication succeed (`isStreaming == YES`).
+  - On any failure (refused/timed-out TCP socket, TLS error, wrong password, or server auth rejection), K93Desk records `lastErrorMessage` and the timestamped `recentConnectionLog` (20-entry ring buffer), displays a clear error card with `Retry`, `Edit Host`, and `Back to Hosts`, and tears down the failed backend cleanly so host cards return to idle.
+  - The **Local GPU Test Pattern** remains an explicit labeled action in Standby mode and is never auto-triggered when connecting to a host.
 
 ## Wake-on-LAN (WoL)
 

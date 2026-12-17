@@ -12,8 +12,9 @@ typedef struct K93DeskSelfTestSummary {
 @interface K93DeskSelfTest : NSObject
 
 /*
- * Runs 80+ live silicon assertions across K93Desk core, all 5 protocol engines,
- * mutually-exclusive session switching, UI shell/sheets/canvas, and Peak RSS < 28 MB.
+ * Runs 90+ live silicon assertions across K93Desk core, URI sanitizer, all 5 protocol
+ * engines (including Apple ARD Type 30 & RFB 3.889), honest session state machine,
+ * mutually-exclusive switching, UI shell/sheets/canvas, and Peak RSS < 28 MB.
  * Returns 0 on 100% pass, non-zero otherwise.
  */
 + (int)runSelfTest;

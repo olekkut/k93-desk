@@ -1,6 +1,6 @@
 /*
  * K93RustDeskBackend.m
- * K93Desk v1.0.0 - Objective-C ARC RustDesk / SubnetDesk H.264 Backend (<K93DeskBackend>)
+ * K93Desk v1.1.0 - Objective-C ARC RustDesk / SubnetDesk H.264 Backend (<K93DeskBackend>)
  *
  * Threading & Jetsam safety:
  * - All blocking TCP/UDP/Protobuf/crypto I/O runs strictly on one serial GCD
@@ -16,6 +16,7 @@
 #import "backends/rustdesk/K93RustDeskBackend.h"
 #import "backends/rustdesk/K93RustDeskCore.h"
 #import <K93ApplianceKit.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/time.h>
@@ -235,6 +236,10 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
 
 - (void)transitionState:(K93DeskConnectionState)newState message:(nullable NSString *)message {
     [_lock lock];
+    if (_stopRequested && newState != K93_DESK_STATE_DISCONNECTED) {
+        [_lock unlock];
+        return;
+    }
     _state = newState;
     _cachedStats.state = newState;
     if (message) {
@@ -409,8 +414,14 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
     cfg.callbacks.on_codec_rejected = k93RDCoreCodecRejectedCB;
     cfg.callbacks.user_ctx = (__bridge void *)self;
 
+    NSString *connectMsg = (cfg.mode == K93_RD_MODE_RENDEZVOUS_TCP)
+        ? [NSString stringWithFormat:@"Contacting RustDesk hbbs %s:%u...",
+           cfg.rendezvous_host, (unsigned)cfg.rendezvous_port]
+        : [NSString stringWithFormat:@"Connecting TCP to RustDesk %s:%u...",
+           cfg.host, (unsigned)cfg.port];
+
     K93RDClient *client = k93_rd_client_create(&cfg);
-    k93_rd_backend_secure_zero(cfg.password, sizeof(cfg.password));
+    k93_rd_backend_secure_zero(&cfg, sizeof(cfg));
     if (!client) {
         if (error) {
             *error = [self makeErrorWithCode:K93DeskErrorOutOfMemory
@@ -436,7 +447,7 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
     _state = K93_DESK_STATE_CONNECTING;
     [_lock unlock];
 
-    [self transitionState:K93_DESK_STATE_CONNECTING message:@"Connecting to RustDesk peer..."];
+    [self transitionState:K93_DESK_STATE_CONNECTING message:connectMsg];
 
     __weak K93RustDeskBackend *weakSelf = self;
     dispatch_async(_ioQueue, ^{
@@ -488,7 +499,9 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
         return;
     }
 
+    errno = 0;
     int rc = k93_rd_connect(c);
+    int savedErrno = errno;
     if (rc != K93_RD_OK) {
         [_lock lock];
         BOOL stopped = (_stopRequested || _sessionGen != gen);
@@ -496,19 +509,34 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
         if (!stopped) {
             const char *errCStr = k93_rd_last_error(c);
             NSString *msg = (errCStr && errCStr[0] != '\0')
-                                ? [NSString stringWithUTF8String:errCStr]
+                                ? ([NSString stringWithUTF8String:errCStr] ?: @"RustDesk connection failed")
                                 : @"RustDesk connection failed";
             K93DeskErrorCode code = K93DeskErrorConnectionFailed;
             if (rc == K93_RD_ERR_AUTH) {
                 code = K93DeskErrorAuthFailed;
             } else if (rc == K93_RD_ERR_TIMEOUT) {
                 code = K93DeskErrorTimeout;
+                if ([msg rangeOfString:@"timed out" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+                    msg = [NSString stringWithFormat:@"%@ (timed out)", msg];
+                }
             } else if (rc == K93_RD_ERR_CRYPTO) {
                 code = K93DeskErrorTLSFailed;
+            } else if (rc == K93_RD_ERR_PROTOBUF || rc == K93_RD_ERR_BOUNDS) {
+                code = K93DeskErrorProtocolViolation;
+            } else if ((rc == K93_RD_ERR_IO || rc == K93_RD_ERR_RENDEZVOUS || rc == K93_RD_ERR_RELAY) &&
+                       savedErrno != 0 && savedErrno != EINPROGRESS) {
+                msg = [NSString stringWithFormat:@"%@: %s", msg, strerror(savedErrno)];
             }
             [self transitionState:K93_DESK_STATE_ERROR message:msg];
             [self emitErrorCode:code message:msg];
         }
+        return;
+    }
+
+    [_lock lock];
+    BOOL stoppedAfterConnect = (_stopRequested || _sessionGen != gen || _client != c);
+    [_lock unlock];
+    if (stoppedAfterConnect) {
         return;
     }
 
@@ -536,7 +564,9 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
 
         [self flushOutboundCommandsOnIOQueue:c];
 
+        errno = 0;
         int pr = k93_rd_poll_message(c, 50u);
+        int pollErrno = errno;
         if (pr < 0 && pr != K93_RD_ERR_UNSUPPORTED_CODEC) {
             [_lock lock];
             BOOL expectedStop = (_stopRequested || _sessionGen != gen);
@@ -544,13 +574,24 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
             if (!expectedStop) {
                 const char *errCStr = k93_rd_last_error(c);
                 NSString *msg = (errCStr && errCStr[0] != '\0')
-                                    ? [NSString stringWithUTF8String:errCStr]
+                                    ? ([NSString stringWithUTF8String:errCStr] ?: @"RustDesk session closed")
                                     : @"RustDesk session closed";
                 if (pr == K93_RD_ERR_CLOSED) {
                     [self transitionState:K93_DESK_STATE_DISCONNECTED message:msg];
                 } else {
+                    K93DeskErrorCode pcode = K93DeskErrorProtocolViolation;
+                    if (pr == K93_RD_ERR_TIMEOUT) {
+                        pcode = K93DeskErrorTimeout;
+                    } else if (pr == K93_RD_ERR_CRYPTO) {
+                        pcode = K93DeskErrorTLSFailed;
+                    } else if (pr == K93_RD_ERR_IO) {
+                        pcode = K93DeskErrorConnectionFailed;
+                        if (pollErrno != 0 && pollErrno != EINPROGRESS) {
+                            msg = [NSString stringWithFormat:@"%@: %s", msg, strerror(pollErrno)];
+                        }
+                    }
                     [self transitionState:K93_DESK_STATE_ERROR message:msg];
-                    [self emitErrorCode:K93DeskErrorProtocolViolation message:msg];
+                    [self emitErrorCode:pcode message:msg];
                 }
             }
             break;
@@ -620,7 +661,8 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
         }
     };
     if (dispatch_get_specific(kK93RDIoQueueKey) == kK93RDIoQueueKey) {
-        cleanupBlock();
+        /* Defer client destroy until current _ioQueue worker frame unwinds (zero UAF). */
+        dispatch_async(_ioQueue, cleanupBlock);
     } else {
         dispatch_sync(_ioQueue, cleanupBlock);
     }

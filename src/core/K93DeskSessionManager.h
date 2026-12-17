@@ -75,8 +75,13 @@ didReceiveClipboardText:(NSString *)text;
 @property (nonatomic, strong, readonly) K93PluginRegistry *pluginRegistry;
 @property (nonatomic, strong, readonly, nullable) id<K93DeskBackend> activeBackend;
 @property (nonatomic, assign, readonly) BOOL hasActiveSession;
+@property (nonatomic, assign, readonly) BOOL isStreaming;
+@property (nonatomic, assign, readonly) BOOL isConnecting;
 @property (nonatomic, assign, readonly) K93DeskProtocolKind activeProtocol;
 @property (nonatomic, assign, readonly) K93DeskConnectionState connectionState;
+@property (nonatomic, copy, readonly, nullable) NSString *lastErrorMessage;
+@property (nonatomic, copy, readonly, nullable) NSString *statusMessage;
+@property (nonatomic, copy, readonly) NSArray<NSString *> *recentConnectionLog;
 @property (nonatomic, assign, readonly) BOOL isStill444Active;
 @property (nonatomic, assign, readonly) BOOL isUsingVNCCompanion;
 @property (nonatomic, assign, readonly) NSUInteger totalSwitchesPerformed;
@@ -117,8 +122,14 @@ didReceiveClipboardText:(NSString *)text;
 /* Synchronously tear down active backend, detach pipeline, and trigger Tier 1 trim. */
 - (void)disconnectActiveSession;
 
+/* Clear the cached last error message (e.g., when dismissing the error card). */
+- (void)clearLastError;
+
 /* Copy active host profile if a session is active. Returns YES if active. */
 - (BOOL)getActiveProfile:(K93DeskHostProfile *)outProfile;
+
+/* Copy last attempted or active host profile (preserved after error teardown for Retry / Edit Host). */
+- (BOOL)getLastAttemptedProfile:(K93DeskHostProfile *)outProfile;
 
 /* Forward input event to the active backend. */
 - (BOOL)sendInputEvent:(const K93DeskInputEvent *)event;

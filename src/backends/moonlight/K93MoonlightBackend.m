@@ -1,6 +1,6 @@
 /*
  * K93MoonlightBackend.m
- * K93Desk v1.0.0 - Moonlight / Sunshine / Apollo / Vibepollo / Wolf ObjC ARC Backend
+ * K93Desk v1.1.0 - Moonlight / Sunshine / Apollo / Vibepollo / Wolf ObjC ARC Backend
  *
  * Strictly conforms to <K93DeskBackend>. Runs all network I/O and C99 session
  * state exclusively on a dedicated worker pthread so UI input calls never block
@@ -231,6 +231,10 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
 }
 
 - (void)transitionState:(K93DeskConnectionState)state message:(nullable NSString *)message {
+    if ([self isStopRequested] && state != K93_DESK_STATE_DISCONNECTED) {
+        return;
+    }
+
     pthread_mutex_lock(&_stateLock);
     _connectionState = state;
     pthread_mutex_unlock(&_stateLock);
@@ -252,6 +256,9 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
 }
 
 - (void)reportErrorCode:(K93DeskErrorCode)code message:(NSString *)message {
+    if ([self isStopRequested]) {
+        return;
+    }
     NSError *err = [self errorWithCode:code message:message];
     [self transitionState:K93_DESK_STATE_ERROR message:message];
     id<K93DeskBackendDelegate> del = self.delegate;
@@ -308,6 +315,7 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
 
     pthread_mutex_lock(&_stateLock);
     _profile = *profile;
+    /* Scrub unused credential copy immediately after PIN extraction below */
     _mlConfig = cfg;
     _isWiredUSBMode = cfg.endpoint.is_wired_usb ? YES : NO;
     _isHostPaired = NO;
@@ -323,6 +331,7 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
         _pendingPIN[K93_ML_PIN_LEN] = '\0';
         _hasPendingPIN = YES;
     }
+    k93_ml_backend_secure_zero(_profile.credential_key, sizeof(_profile.credential_key));
 
     __sync_lock_test_and_set(&_stopRequested, 0);
     __sync_lock_test_and_set(&_keyframeRequested, 0);
@@ -348,14 +357,40 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     _cachedStats.is_tls_encrypted = cfg.endpoint.tls_enabled;
     snprintf(_cachedStats.mode_name, sizeof(_cachedStats.mode_name), "%s",
              cfg.endpoint.is_wired_usb ? "Moonlight USB H.264" : "Moonlight H.264");
-    snprintf(_cachedStats.status_message, sizeof(_cachedStats.status_message), "Connecting");
+    snprintf(_cachedStats.status_message, sizeof(_cachedStats.status_message),
+             "Connecting to %s:%u...", cfg.endpoint.host, (unsigned)cfg.endpoint.http_port);
     pthread_mutex_unlock(&_statsLock);
+
+    _connectionState = K93_DESK_STATE_CONNECTING;
+    pthread_mutex_unlock(&_stateLock);
+
+    NSString *connectMsg = cfg.endpoint.is_wired_usb
+        ? [NSString stringWithFormat:@"Connecting (Wired USB 127.0.0.1:%u)...",
+           (unsigned)cfg.endpoint.http_port]
+        : [NSString stringWithFormat:@"Connecting to %s:%u...",
+           cfg.endpoint.host, (unsigned)cfg.endpoint.http_port];
+    [self transitionState:K93_DESK_STATE_CONNECTING message:connectMsg];
+
+    pthread_mutex_lock(&_stateLock);
+    if ([self isStopRequested]) {
+        k93_ml_backend_secure_zero(&_profile, sizeof(_profile));
+        k93_ml_backend_secure_zero(_pendingPIN, sizeof(_pendingPIN));
+        _hasPendingPIN = NO;
+        _connectionState = K93_DESK_STATE_DISCONNECTED;
+        pthread_mutex_unlock(&_stateLock);
+        if (error) {
+            *error = [self errorWithCode:K93DeskErrorConnectionFailed
+                                 message:@"Connection cancelled."];
+        }
+        return NO;
+    }
 
     int rc = pthread_create(&_workerThread, NULL, k93MoonlightWorkerEntry, (__bridge void *)self);
     if (rc != 0) {
         k93_ml_backend_secure_zero(&_profile, sizeof(_profile));
         k93_ml_backend_secure_zero(_pendingPIN, sizeof(_pendingPIN));
         _hasPendingPIN = NO;
+        _connectionState = K93_DESK_STATE_DISCONNECTED;
         pthread_mutex_unlock(&_stateLock);
         if (error) {
             *error = [self errorWithCode:K93DeskErrorOutOfMemory
@@ -365,9 +400,6 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     }
     _workerRunning = YES;
     pthread_mutex_unlock(&_stateLock);
-
-    [self transitionState:K93_DESK_STATE_CONNECTING
-                  message:cfg.endpoint.is_wired_usb ? @"Connecting (Wired USB 127.0.0.1)" : @"Connecting to host"];
     return YES;
 }
 
@@ -408,7 +440,7 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     _isWiredUSBMode = NO;
     k93_ml_backend_secure_zero(_pendingPIN, sizeof(_pendingPIN));
     k93_ml_backend_secure_zero(&_profile, sizeof(_profile));
-    memset(&_mlConfig, 0, sizeof(_mlConfig));
+    k93_ml_backend_secure_zero(&_mlConfig, sizeof(_mlConfig));
     K93DeskConnectionState prevState = _connectionState;
     _connectionState = K93_DESK_STATE_DISCONNECTED;
     pthread_mutex_unlock(&_stateLock);
@@ -666,15 +698,41 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     }
 
     /* 1. Query /serverinfo */
+    [self transitionState:K93_DESK_STATE_CONNECTING
+                  message:[NSString stringWithFormat:@"Querying Moonlight /serverinfo (%s:%u)...",
+                           cfg.endpoint.host, (unsigned)cfg.endpoint.http_port]];
+
     K93MoonlightServerInfo info;
+    errno = 0;
     int rc = k93_ml_session_query_serverinfo(session, &info);
+    int savedErrno = errno;
     if ([self isStopRequested]) {
         k93_ml_session_destroy(session);
         return;
     }
     if (rc != K93_ML_OK) {
-        K93DeskErrorCode ecode = (rc == K93_ML_ERR_TIMEOUT) ? K93DeskErrorTimeout : K93DeskErrorConnectionFailed;
-        [self reportErrorCode:ecode message:@"Failed to reach Moonlight/Sunshine host."];
+        K93DeskErrorCode ecode = K93DeskErrorConnectionFailed;
+        NSString *msg = nil;
+        if (rc == K93_ML_ERR_TIMEOUT) {
+            ecode = K93DeskErrorTimeout;
+            msg = [NSString stringWithFormat:@"Connection timed out reaching Moonlight host (%s:%u)",
+                   cfg.endpoint.host, (unsigned)cfg.endpoint.http_port];
+        } else if (rc == K93_ML_ERR_TLS) {
+            ecode = K93DeskErrorTLSFailed;
+            msg = [NSString stringWithFormat:@"Moonlight TLS verification failed (%s:%u)",
+                   cfg.endpoint.host, (unsigned)cfg.endpoint.https_port];
+        } else if (rc == K93_ML_ERR_PROTOCOL) {
+            ecode = K93DeskErrorProtocolViolation;
+            msg = [NSString stringWithFormat:@"Invalid Moonlight /serverinfo response from %s:%u",
+                   cfg.endpoint.host, (unsigned)cfg.endpoint.http_port];
+        } else if (savedErrno != 0 && savedErrno != EINPROGRESS) {
+            msg = [NSString stringWithFormat:@"Failed to connect to Moonlight host %s:%u: %s",
+                   cfg.endpoint.host, (unsigned)cfg.endpoint.http_port, strerror(savedErrno)];
+        } else {
+            msg = [NSString stringWithFormat:@"Moonlight host %s:%u refused connection or is unreachable",
+                   cfg.endpoint.host, (unsigned)cfg.endpoint.http_port];
+        }
+        [self reportErrorCode:ecode message:msg];
         k93_ml_session_destroy(session);
         return;
     }
@@ -697,7 +755,9 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
             k93_ml_session_destroy(session);
             return;
         }
+        errno = 0;
         rc = k93_ml_session_pair_with_pin(session, pin_buf);
+        savedErrno = errno;
         k93_ml_backend_secure_zero(pin_buf, sizeof(pin_buf));
         if ([self isStopRequested]) {
             k93_ml_session_destroy(session);
@@ -710,13 +770,29 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
             pthread_mutex_unlock(&_stateLock);
             break;
         }
-        [self reportErrorCode:K93DeskErrorAuthFailed
-                      message:@"Pairing PIN rejected by host."];
+        K93DeskErrorCode pcode = K93DeskErrorAuthFailed;
+        NSString *pmsg = @"Pairing PIN rejected by host.";
+        if (rc == K93_ML_ERR_TIMEOUT) {
+            pcode = K93DeskErrorTimeout;
+            pmsg = @"Moonlight pairing timed out.";
+        } else if (rc == K93_ML_ERR_TLS) {
+            pcode = K93DeskErrorTLSFailed;
+            pmsg = @"Moonlight pairing TLS certificate verification failed.";
+        } else if (rc == K93_ML_ERR_NETWORK) {
+            pcode = K93DeskErrorConnectionFailed;
+            pmsg = (savedErrno != 0 && savedErrno != EINPROGRESS)
+                ? [NSString stringWithFormat:@"Moonlight pairing network error: %s", strerror(savedErrno)]
+                : @"Moonlight pairing network connection lost.";
+        }
+        [self reportErrorCode:pcode message:pmsg];
         k93_ml_session_destroy(session);
         return;
     }
 
     /* 3. Fetch /applist to pick Desktop / Virtual Display app ID */
+    [self transitionState:K93_DESK_STATE_CONNECTING
+                  message:@"Negotiating RTSP H.264 8-bit SDR stream..."];
+
     uint32_t target_app_id = 1u;
     if (info.current_game != 0u) {
         target_app_id = info.current_game;
@@ -741,14 +817,22 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     }
 
     /* 4. Launch / Resume + RTSP H.264 8-bit SDR negotiation + UDP media open */
+    errno = 0;
     rc = k93_ml_session_start_stream(session, target_app_id, cfg.endpoint.tls_enabled);
+    savedErrno = errno;
     if ([self isStopRequested]) {
         k93_ml_session_destroy(session);
         return;
     }
     if (rc != K93_ML_OK) {
+        K93DeskSessionStats errStats;
+        k93_ml_session_get_stats(session, &errStats);
+        NSString *coreReason = (errStats.status_message[0] != '\0')
+            ? [NSString stringWithUTF8String:errStats.status_message]
+            : nil;
+
         K93DeskErrorCode ecode = K93DeskErrorConnectionFailed;
-        NSString *msg = @"Failed to start Moonlight H.264 stream.";
+        NSString *msg = coreReason ? coreReason : @"Failed to start Moonlight H.264 stream.";
         if (rc == K93_ML_ERR_UNSUPPORTED_CODEC) {
             ecode = K93DeskErrorProtocolViolation;
             msg = @"Host forced HEVC/AV1; iPad 2 requires H.264 8-bit SDR.";
@@ -757,7 +841,13 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
             msg = @"TLS certificate verification failed.";
         } else if (rc == K93_ML_ERR_TIMEOUT) {
             ecode = K93DeskErrorTimeout;
-            msg = @"Timed out negotiating RTSP session.";
+            msg = coreReason
+                ? [NSString stringWithFormat:@"%@ (timed out)", coreReason]
+                : @"Timed out negotiating RTSP session.";
+        } else if (rc == K93_ML_ERR_NETWORK && savedErrno != 0 && savedErrno != EINPROGRESS) {
+            msg = [NSString stringWithFormat:@"%@: %s",
+                   coreReason ? coreReason : @"Moonlight stream network error",
+                   strerror(savedErrno)];
         }
         [self reportErrorCode:ecode message:msg];
         k93_ml_session_destroy(session);
@@ -808,13 +898,21 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
             (void)k93_ml_session_request_idr(session);
         }
 
+        errno = 0;
         int prc = k93_ml_session_poll(session, K93_ML_BACKEND_POLL_TIMEOUT_MS, &cbs);
+        int pollErrno = errno;
         if (prc == K93_ML_ERR_CLOSED) {
+            if (![self isStopRequested] && [self connectionState] != K93_DESK_STATE_DISCONNECTED) {
+                [self transitionState:K93_DESK_STATE_DISCONNECTED
+                              message:@"Remote Moonlight host closed stream"];
+            }
             break;
         }
         if (prc != K93_ML_OK && prc != K93_ML_ERR_TIMEOUT) {
-            [self reportErrorCode:K93DeskErrorConnectionFailed
-                          message:@"Moonlight UDP transport error."];
+            NSString *pollMsg = (pollErrno != 0 && pollErrno != EINPROGRESS)
+                ? [NSString stringWithFormat:@"Moonlight UDP transport error: %s", strerror(pollErrno)]
+                : @"Moonlight UDP transport error.";
+            [self reportErrorCode:K93DeskErrorConnectionFailed message:pollMsg];
             break;
         }
         [self publishStatsFromSession:session force:NO];

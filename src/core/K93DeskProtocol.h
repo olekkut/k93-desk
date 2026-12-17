@@ -3,7 +3,7 @@
 
 /*
  * K93DeskProtocol.h
- * K93Desk v1.0.0 - Shared Pure-C99 & Objective-C Protocol Types
+ * K93Desk v1.1.0 - Shared Pure-C99 & Objective-C Protocol Types
  *
  * Target: Apple iPad 2 (iPad2,4, armv7, iOS 8.4.1, 1024x768 1x IPS LCD)
  * Strict pure-C99 header: zero Apple/ObjC dependencies, safe to include from
@@ -461,6 +461,18 @@ K93_DESK_INLINE void k93_desk_host_profile_init_preset(K93DeskHostProfile *out,
     } else if (out->protocol == K93_DESK_PROTO_VNC) {
         out->audio_enabled = false;
         out->bitrate_kbps = 6000u;
+        if (preset == K93_DESK_PRESET_MACOS_SCREEN_SHARING) {
+            static const char kMacName[] = "macOS Screen Sharing";
+            size_t name_len = sizeof(kMacName) - 1u;
+            if (name_len >= sizeof(out->name)) {
+                name_len = sizeof(out->name) - 1u;
+            }
+            out->port = K93_DESK_PORT_VNC;
+            out->tls_enabled = false;
+            out->still_444_refinement = true;
+            memcpy(out->name, kMacName, name_len);
+            out->name[name_len] = '\0';
+        }
     } else if (preset == K93_DESK_PRESET_RUSTDESK_OSS) {
         out->relay_port = K93_DESK_PORT_RUSTDESK_HBBS;
     }

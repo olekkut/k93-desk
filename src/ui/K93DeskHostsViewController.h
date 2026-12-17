@@ -40,6 +40,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)saveHostStore;
 - (void)applyTheme:(K93Theme *)theme;
 
+/* Explicit helper for --render-previews / K93DeskSelfTest; normal launches stay empty. */
+- (void)seedDemoHostsIfEmpty;
+
+/* Jump straight into host edit/credentials flow for a saved host ID (e.g. from Monitor error card). */
+- (void)presentEditFlowForHostId:(NSString *)hostId;
+- (void)presentCredentialsEditorForHostId:(NSString *)hostId;
+
 /* Sheet builders exposed for interactive use and deterministic self-test / preview capture. */
 - (K93MenuSheetController *)buildPresetPickerMenuForTheme:(K93Theme *)theme;
 - (K93MenuSheetController *)buildHostActionsMenuForProfile:(const K93DeskHostProfile *)profile

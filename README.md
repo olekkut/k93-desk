@@ -1,4 +1,4 @@
-# K93Desk v1.0.0
+# K93Desk v1.1.0
 
 Universal Multi-Protocol Remote Desktop and Wireless Monitor Appliance for Apple iPad 2 (`iPad2,4` / `K93aAP`, 32-bit `armv7`, iOS 8.4.1, 512 MB RAM), built on `K93ApplianceKit`.
 
@@ -8,6 +8,7 @@ K93Desk turns an iPad 2 into a fast, low-memory remote workstation client and 10
 
 - **Apple A5 Hardware H.264 Decode:** `K93H264Decoder` (`AVSampleBufferDisplayLayer` zero-copy + `VTDecompressionSession` NV12 fallback), forcing 8-bit SDR H.264 (never HEVC/AV1/dual-pass AVC444).
 - **PowerVR SGX543MP2 Dirty-Rect 4:4:4 Canvas:** `K93GLESFramebufferRenderer` (`glTexSubImage2D` dirty-rectangle uploads with nearest/linear filtering, pan/zoom, and mandatory background `glFinish()` safety).
+- **Honest Connection State Machine & Diagnostics:** `K93DeskSessionManager` strictly separates `isConnecting` from `isStreaming`. Across all 5 backends, status pills and host badges show `LIVE` only after real socket connect + protocol handshake + authentication succeed. Handshake stages, exact socket/RFB/TLS/ARD error reasons, and a 20-entry credential-free `recentConnectionLog` drive crisp Connecting and Error cards on the Monitor tab (with `Cancel`, `Retry`, `Edit Host`, and `Back to Hosts`) and automatic failed-backend teardown.
 - **Zero-Conflict Protocol Switchboard:** All 5 protocol engines are registered in `K93PluginRegistry` with independent ON/OFF switches. Only one backend can ever be active at a time; switching or disconnecting performs a full teardown and triggers a `K93MemoryCoordinator` Tier 1 trim so inactive backends consume 0 KB RAM and 0% CPU.
 - **Hardware-First Ergonomics:** Native 1024x768 1x layout, multi-touch Direct and Trackpad input modes, pinch-to-zoom and pan, Bluetooth 2.1 `UIKeyCommand` hardware keyboard router, virtual keyboard with `K93KeyboardAccessoryBar` (`ESC`, `TAB`, `CTRL`, `ALT`, `WIN/CMD`, `Ctrl+Alt+Del`, `Alt+Tab`, `F1`-`F12`), 1-tap Crisp 4:4:4 VNC/Still Toggle, Fullscreen Kiosk Toggle, Wake-on-LAN, and a live Stats HUD (`FPS / Mbps / RTT / RSS / Protocol`).
 
@@ -17,7 +18,7 @@ K93Desk turns an iPad 2 into a fast, low-memory remote workstation client and 10
 | :-: | :--- | :--- | :--- |
 | 1 | **Moonlight / GameStream** | HTTPS/TLS + RTSP + UDP RTP H.264 (60 FPS) + Wired USB `127.0.0.1` | Vibepollo, Foundation-Sunshine, Sunshine, Apollo, Wolf, Punktfunk |
 | 2 | **Microsoft RDP + IronRDP** | TPKT/X.224 + Mbed TLS 3.6.8 + NLA + RDPGFX AVC420 H.264 + Fast-Path Bitmaps + `DISP` resize | Windows RDP, `macrdp`, `ClawTank`, `hypr-rdp`, `waydesk`, `wayshare` |
-| 3 | **VNC / RFB 3.8** | RFB 3.8 + VNCAuth DES + VeNCrypt TLS + Raw/CopyRect/RRE/Zlib/ZRLE/Tight 4:4:4 dirty rects | `wayvnc`, Pi-KVM, TigerVNC, TightVNC, Proxmox, macOS Screen Sharing, crisp-text companion |
+| 3 | **VNC / RFB 3.8 & 3.889** | RFB 3.8 / 3.889 + Apple ARD Type 30 (DH + MD5 + AES-128-ECB) + VNCAuth DES + VeNCrypt TLS + Raw/CopyRect/RRE/Hextile/Zlib/ZRLE/Tight 4:4:4 dirty rects | macOS Screen Sharing, `wayvnc`, Pi-KVM, TigerVNC, TightVNC, Proxmox, crisp-text companion |
 | 4 | **RustDesk (Self-Hosted)** | Protobuf wire codec + `hbbs`/`hbbr` + Direct LAN TCP 21118 + H.264-only (`VideoFrame.h264s`) | RustDesk v1.1.x / v1.5.x OSS, SubnetDesk direct LAN |
 | 5 | **K93Beam LAN** | Custom `K93BM1` 24-byte header + HMAC-SHA256 + H.264 motion + 250 ms Zlib 4:4:4 still-tile refinement | Ultra-lean 1024x768 wireless monitor via included `host/k93beam-host/k93beam_host.py` |
 
@@ -33,8 +34,8 @@ See [docs/PROTOCOLS.md](docs/PROTOCOLS.md) for complete per-host configuration g
 
 ## UI Architecture (4-Tab Appliance Shell)
 
-1. **Hosts:** Saved host profiles with protocol badge, preset tag, 1-tap Connect, Wake-on-LAN magic packet trigger, and Add/Edit/Preset sheets built strictly with `K93OverlayViewController` and `K93NumberPickerSheetController`.
-2. **Monitor:** 60-FPS remote display canvas hosting both `K93H264Decoder` (`AVSampleBufferDisplayLayer`) and `K93GLESFramebufferRenderer` (4:4:4 dirty-rect OpenGL ES 2.0 view), Direct vs Trackpad touch input, pinch-zoom/pan, Bluetooth 2.1 `UIKeyCommand` routing, virtual keyboard + `K93KeyboardAccessoryBar`, floating collapsible toolbar, 1-tap Crisp 4:4:4 Toggle, Fullscreen Kiosk Toggle, and Live Stats HUD.
+1. **Hosts:** Clean empty-state first launch (zero fake pre-seeded LAN IPs), quick preset ribbon including `macOS Screen Sharing`, saved host cards with honest `CONNECTING` / `LIVE` badges, 1-tap Connect/Cancel/Disconnect, Wake-on-LAN trigger, automatic URI sanitization (`vnc://192.0.2.111/`, `rdp://10.0.0.5:3390/`), streamlined 1-tap Credentials sheet after creating VNC/macOS/RDP/RustDesk hosts, and Add/Edit/Preset sheets built strictly with `K93OverlayViewController` and `K93NumberPickerSheetController`.
+2. **Monitor:** 60-FPS remote display canvas hosting both `K93H264Decoder` (`AVSampleBufferDisplayLayer`) and `K93GLESFramebufferRenderer` (4:4:4 dirty-rect OpenGL ES 2.0 view), clear Connecting progress & Error recovery overlays (`Retry`, `Edit Host`, `Back to Hosts`), explicit Standby `Local GPU Test Pattern` button, Direct vs Trackpad touch input, pinch-zoom/pan, Bluetooth 2.1 `UIKeyCommand` routing, virtual keyboard + `K93KeyboardAccessoryBar`, floating collapsible toolbar, 1-tap Crisp 4:4:4 Toggle, Fullscreen Kiosk Toggle, and Live Stats HUD.
 3. **Protocols:** Protocol Switchboard & Global Settings powered by `K93PluginRegistry`. Independently enable/disable each of the 5 protocol engines, view active/inactive non-conflicting status badges, and configure default resolution (`1024x768`), FPS (`30`/`60`), bitrate (`2-15 Mbps`), Wired USB `127.0.0.1` loopback mode, Adaptive Idle Dropper, and TLS TOFU verification policy.
 4. **Diagnostics:** `K93DiagnosticsViewController` with live Mach RSS, Peak RSS, Memory Tier 1/2/3 cache purge controls, device/Wi-Fi/battery telemetry, Mbed TLS 3.6.8 updatable Mozilla Root CA bundle manager, and 1-tap live silicon self-test trigger.
 
@@ -50,7 +51,7 @@ flock /tmp/k93-kit-build.lock python3 tests/run_host_tests.py
 # Cross-compile armv7-apple-ios8.0 K93Desk.app:
 flock /tmp/k93-kit-build.lock make
 
-# Build installable Cydia/dpkg package (~/k93a-out/k93-desk/org.olekkut.k93desk_1.0.0_iphoneos-arm.deb):
+# Build installable Cydia/dpkg package (~/k93a-out/k93-desk/org.olekkut.k93desk_1.1.0_iphoneos-arm.deb):
 flock /tmp/k93-kit-build.lock make deb
 
 # Run all 10 K93ApplianceKit static, ABI, privacy, C99, and armv7 Mach-O binary gates:
@@ -60,7 +61,7 @@ flock /tmp/k93-kit-build.lock make gates
 ### On-Device Verification (iPad 2)
 
 ```bash
-# Run 80+ live silicon assertions + Peak RSS < 28 MB check:
+# Run 90+ live silicon assertions + Peak RSS < 28 MB check:
 /Applications/K93Desk.app/K93Desk --self-test
 
 # Capture 6 live 1024x768 1x UI previews:

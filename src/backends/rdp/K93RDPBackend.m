@@ -2,6 +2,7 @@
 #import "backends/rdp/K93RDPCore.h"
 #import <K93ApplianceKit.h>
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -344,6 +345,9 @@ static int rdp_cb_tls_fp(const uint8_t sha256[32], const char sha256_hex[65], vo
 
     NSString *hostCopy = [NSString stringWithUTF8String:addr];
     uint16_t portCopy = port;
+    NSString *connectMsg = [NSString stringWithFormat:@"Connecting TCP to %@:%u...",
+                            hostCopy ? hostCopy : @"host", (unsigned)portCopy];
+    [self handleCoreStateChange:K93_DESK_STATE_CONNECTING message:connectMsg.UTF8String];
 
     dispatch_async(_ioQueue, ^{
         @autoreleasepool {
@@ -421,7 +425,9 @@ static int rdp_cb_tls_fp(const uint8_t sha256[32], const char sha256_hex[65], vo
     scfg.timeout_ms = K93_RDP_CONNECT_TIMEOUT_MS;
 
     K93TLSStream *stream = NULL;
+    errno = 0;
     int src = k93_stream_connect(host.UTF8String, port, &scfg, &stream);
+    int savedErrno = errno;
 
     [_lock lock];
     stopped = (_stopRequested || _sessionGen != gen);
@@ -435,12 +441,20 @@ static int rdp_cb_tls_fp(const uint8_t sha256[32], const char sha256_hex[65], vo
     }
 
     if (src != K93_STREAM_OK || !stream) {
-        NSString *msg = (src == K93_STREAM_ERR_TIMEOUT)
-                            ? @"RDP TCP connect timed out."
-                            : @"RDP TCP connection failed.";
-        K93DeskErrorCode code = (src == K93_STREAM_ERR_TIMEOUT)
-                                    ? K93DeskErrorTimeout
-                                    : K93DeskErrorConnectionFailed;
+        NSString *msg = nil;
+        K93DeskErrorCode code = K93DeskErrorConnectionFailed;
+        if (src == K93_STREAM_ERR_RESOLVE) {
+            msg = [NSString stringWithFormat:@"RDP DNS lookup failed for %@", host];
+        } else if (src == K93_STREAM_ERR_TIMEOUT) {
+            code = K93DeskErrorTimeout;
+            msg = [NSString stringWithFormat:@"RDP TCP connect timed out (%@:%u)", host, (unsigned)port];
+        } else if (savedErrno != 0 && savedErrno != EINPROGRESS) {
+            msg = [NSString stringWithFormat:@"RDP TCP connect to %@:%u failed: %s",
+                   host, (unsigned)port, strerror(savedErrno)];
+        } else {
+            msg = [NSString stringWithFormat:@"RDP TCP connection refused or unreachable (%@:%u)",
+                   host, (unsigned)port];
+        }
         [self handleCoreStateChange:K93_DESK_STATE_ERROR message:msg.UTF8String];
         id<K93DeskBackendDelegate> del = self.delegate;
         if (del && [del respondsToSelector:@selector(deskBackend:didEncounterError:)]) {
@@ -455,18 +469,27 @@ static int rdp_cb_tls_fp(const uint8_t sha256[32], const char sha256_hex[65], vo
     [_lock unlock];
 
     /* Step 2: Run full RDP handshake (X.224 -> TLS/CredSSP NLA -> MCS -> Capabilities) */
+    errno = 0;
     int rc = k93_rdp_client_connect_stream(client, stream);
+    savedErrno = errno;
     if (rc != K93_RDP_OK) {
         [_lock lock];
         _activeFd = -1;
         BOOL wasStopped = (_stopRequested || _sessionGen != gen);
+        K93DeskConnectionState curState = _connectionState;
         [_lock unlock];
 
         if (!wasStopped) {
             const char *errCStr = k93_rdp_client_last_error(client);
             NSString *msg = (errCStr && errCStr[0] != '\0')
-                                ? [NSString stringWithUTF8String:errCStr]
+                                ? ([NSString stringWithUTF8String:errCStr] ?: @"RDP handshake failed.")
                                 : @"RDP handshake failed.";
+            if (rc == K93_RDP_ERR_IO && savedErrno != 0 && savedErrno != EINPROGRESS) {
+                msg = [NSString stringWithFormat:@"%@: %s", msg, strerror(savedErrno)];
+            }
+            if (curState != K93_DESK_STATE_ERROR) {
+                [self handleCoreStateChange:K93_DESK_STATE_ERROR message:msg.UTF8String];
+            }
             K93DeskErrorCode code = [self deskErrorCodeForRDPStatus:rc];
             id<K93DeskBackendDelegate> del = self.delegate;
             if (del && [del respondsToSelector:@selector(deskBackend:didEncounterError:)]) {
@@ -492,7 +515,9 @@ static int rdp_cb_tls_fp(const uint8_t sha256[32], const char sha256_hex[65], vo
 
             [self drainPendingOutboundOnIOQueue];
 
+            errno = 0;
             int pr = k93_rdp_client_poll(client, K93_RDP_POLL_SLICE_MS);
+            int pollErrno = errno;
             if (pr < 0) {
                 [_lock lock];
                 BOOL wasStopped = (_stopRequested || _sessionGen != gen);
@@ -504,8 +529,11 @@ static int rdp_cb_tls_fp(const uint8_t sha256[32], const char sha256_hex[65], vo
                     } else {
                         const char *errCStr = k93_rdp_client_last_error(client);
                         NSString *msg = (errCStr && errCStr[0] != '\0')
-                                            ? [NSString stringWithUTF8String:errCStr]
+                                            ? ([NSString stringWithUTF8String:errCStr] ?: @"RDP transport error.")
                                             : @"RDP transport error.";
+                        if (pr == K93_RDP_ERR_IO && pollErrno != 0 && pollErrno != EINPROGRESS) {
+                            msg = [NSString stringWithFormat:@"%@: %s", msg, strerror(pollErrno)];
+                        }
                         [self handleCoreStateChange:K93_DESK_STATE_ERROR message:msg.UTF8String];
                         id<K93DeskBackendDelegate> del = self.delegate;
                         if (del && [del respondsToSelector:@selector(deskBackend:didEncounterError:)]) {
@@ -555,7 +583,8 @@ static int rdp_cb_tls_fp(const uint8_t sha256[32], const char sha256_hex[65], vo
     };
 
     if (dispatch_get_specific(kK93RDPIOQueueKey) == kK93RDPIOQueueKey) {
-        cleanupBlock();
+        /* Defer destroy until current _ioQueue frame unwinds (zero UAF). */
+        dispatch_async(_ioQueue, cleanupBlock);
     } else if (_ioQueue != NULL) {
         dispatch_sync(_ioQueue, cleanupBlock);
     }
@@ -831,6 +860,10 @@ static int rdp_cb_tls_fp(const uint8_t sha256[32], const char sha256_hex[65], vo
                           ? [NSString stringWithUTF8String:msg]
                           : [NSString stringWithUTF8String:k93_desk_state_name(state)];
     [_lock lock];
+    if (_stopRequested && state != K93_DESK_STATE_DISCONNECTED) {
+        [_lock unlock];
+        return;
+    }
     _connectionState = state;
     _stats.state = state;
     snprintf(_stats.status_message, sizeof(_stats.status_message), "%s",

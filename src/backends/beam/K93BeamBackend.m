@@ -1,6 +1,6 @@
 /*
  * K93BeamBackend.m
- * K93Desk v1.0.0 - K93Beam Ultra-Lean Wireless Monitor Backend (ObjC ARC)
+ * K93Desk v1.1.0 - K93Beam Ultra-Lean Wireless Monitor Backend (ObjC ARC)
  *
  * Implements id<K93DeskBackend> over K93BeamProto (K93BM1 binary wire protocol):
  *   - Hardware H.264 30/60 FPS motion stream -> K93H264Decoder
@@ -20,6 +20,7 @@
 #import "audio/K93AudioEngine.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <string.h>
 
@@ -224,6 +225,10 @@ static void *k93_beam_worker_entry(void *arg);
 
 - (void)setConnectionState:(K93DeskConnectionState)state message:(nullable NSString *)message {
     [_stateLock lock];
+    if (_stopRequested && state != K93_DESK_STATE_DISCONNECTED) {
+        [_stateLock unlock];
+        return;
+    }
     _connectionState = state;
     if (message.length > 0) {
         snprintf(_statusMessage, sizeof(_statusMessage), "%s", message.UTF8String);
@@ -262,6 +267,12 @@ static void *k93_beam_worker_entry(void *arg);
 }
 
 - (void)notifyErrorCode:(K93DeskErrorCode)code description:(NSString *)desc {
+    [_stateLock lock];
+    BOOL stopping = _stopRequested;
+    [_stateLock unlock];
+    if (stopping) {
+        return;
+    }
     NSError *err = [self errorWithCode:code description:desc];
     [self setConnectionState:K93_DESK_STATE_ERROR message:desc];
     id<K93DeskBackendDelegate> del = self.delegate;
@@ -292,14 +303,14 @@ static void *k93_beam_worker_entry(void *arg);
         return NO;
     }
 
-    if (profile->tls_enabled && !k93_tls_is_available()) {
+    bool hasPin = (profile->cert_fingerprint_sha256[0] != '\0');
+    if ((profile->tls_enabled || hasPin) && !k93_tls_is_available()) {
         if (error) {
             *error = [self errorWithCode:K93DeskErrorAuthFailed
                              description:@"K93Beam TLS requested but Mbed TLS is unavailable"];
         }
         return NO;
     }
-    bool hasPin = (profile->cert_fingerprint_sha256[0] != '\0');
     if (hasPin && !k93_beam_is_valid_hex_sha256(profile->cert_fingerprint_sha256)) {
         if (error) {
             *error = [self errorWithCode:K93DeskErrorInvalidProfile
@@ -357,8 +368,12 @@ static void *k93_beam_worker_entry(void *arg);
     cfg.fingerprint_ctx      = _pinCtx.has_pin ? &_pinCtx : NULL;
 
     K93BeamClient *newClient = k93_beam_client_create(&cfg);
+    k93_beam_backend_secure_zero(&cfg, sizeof(cfg));
+    /* Scrub credential_key from local profile copy immediately (K93BeamClient holds its own copy). */
+    k93_beam_backend_secure_zero(_profile.credential_key, sizeof(_profile.credential_key));
     if (!newClient) {
-        k93_beam_backend_secure_zero(_profile.credential_key, sizeof(_profile.credential_key));
+        k93_beam_backend_secure_zero(&_profile, sizeof(_profile));
+        k93_beam_backend_secure_zero(&_pinCtx, sizeof(_pinCtx));
         [_stateLock unlock];
         if (error) {
             *error = [self errorWithCode:K93DeskErrorOutOfMemory
@@ -371,17 +386,45 @@ static void *k93_beam_worker_entry(void *arg);
     _client = newClient;
     [_clientAccessLock unlock];
 
-    _workerRunning = YES;
+    _connectionState = K93_DESK_STATE_CONNECTING;
     [_stateLock unlock];
 
     [self setConnectionState:K93_DESK_STATE_CONNECTING
-                     message:[NSString stringWithFormat:@"Connecting to %s:%u", addr, (unsigned)port]];
+                     message:[NSString stringWithFormat:@"Connecting to %s:%u...", addr, (unsigned)port]];
+
+    [_stateLock lock];
+    if (_stopRequested) {
+        [_stateLock unlock];
+        [_clientAccessLock lock];
+        K93BeamClient *cancelledClient = _client;
+        _client = NULL;
+        [_clientAccessLock unlock];
+        if (cancelledClient) {
+            k93_beam_client_destroy(cancelledClient);
+        }
+        [_stateLock lock];
+        k93_beam_backend_secure_zero(&_profile, sizeof(_profile));
+        k93_beam_backend_secure_zero(&_pinCtx, sizeof(_pinCtx));
+        _connectionState = K93_DESK_STATE_DISCONNECTED;
+        [_stateLock unlock];
+        if (error) {
+            *error = [self errorWithCode:K93DeskErrorConnectionFailed
+                             description:@"K93Beam connection cancelled"];
+        }
+        return NO;
+    }
 
     /* Retain self across pthread lifetime; released right before worker exits */
     void *retainedSelf = (__bridge_retained void *)self;
     int prc = pthread_create(&_workerThread, NULL, k93_beam_worker_entry, retainedSelf);
     if (prc != 0) {
         CFRelease(retainedSelf);
+        _workerRunning = NO;
+        _connectionState = K93_DESK_STATE_DISCONNECTED;
+        k93_beam_backend_secure_zero(&_profile, sizeof(_profile));
+        k93_beam_backend_secure_zero(&_pinCtx, sizeof(_pinCtx));
+        [_stateLock unlock];
+
         [_clientAccessLock lock];
         K93BeamClient *failedClient = _client;
         _client = NULL;
@@ -389,17 +432,14 @@ static void *k93_beam_worker_entry(void *arg);
         if (failedClient) {
             k93_beam_client_destroy(failedClient);
         }
-        [_stateLock lock];
-        _workerRunning = NO;
-        k93_beam_backend_secure_zero(_profile.credential_key, sizeof(_profile.credential_key));
-        [_stateLock unlock];
-        [self setConnectionState:K93_DESK_STATE_ERROR message:@"Failed to spawn K93Beam thread"];
         if (error) {
             *error = [self errorWithCode:K93DeskErrorOutOfMemory
                              description:@"Unable to start K93Beam worker thread"];
         }
         return NO;
     }
+    _workerRunning = YES;
+    [_stateLock unlock];
 
     return YES;
 }
@@ -407,6 +447,7 @@ static void *k93_beam_worker_entry(void *arg);
 - (void)disconnect {
     pthread_t threadToJoin;
     BOOL shouldJoin = NO;
+    BOOL onWorkerThread = NO;
     K93H264Decoder *decoderToFlush = nil;
     K93AudioEngine *audioToStop = nil;
     BOOL stopAudio = NO;
@@ -415,8 +456,13 @@ static void *k93_beam_worker_entry(void *arg);
     _stopRequested = YES;
     _sessionGen++;
     if (_workerRunning) {
-        shouldJoin = YES;
         threadToJoin = _workerThread;
+        if (pthread_equal(pthread_self(), threadToJoin)) {
+            onWorkerThread = YES;
+        } else {
+            shouldJoin = YES;
+            _workerRunning = NO;
+        }
     }
     decoderToFlush = _videoDecoder;
     audioToStop = _audioEngine;
@@ -425,29 +471,28 @@ static void *k93_beam_worker_entry(void *arg);
     [_stateLock unlock];
 
     if (shouldJoin) {
-        if (!pthread_equal(pthread_self(), threadToJoin)) {
-            (void)pthread_join(threadToJoin, NULL);
-        }
+        (void)pthread_join(threadToJoin, NULL);
     }
 
     /* Detach client pointer under _clientAccessLock after worker exit so zero UAF is possible */
-    [_clientAccessLock lock];
-    K93BeamClient *clientToDestroy = _client;
-    _client = NULL;
-    [_clientAccessLock unlock];
+    if (!onWorkerThread) {
+        [_clientAccessLock lock];
+        K93BeamClient *clientToDestroy = _client;
+        _client = NULL;
+        [_clientAccessLock unlock];
 
-    if (clientToDestroy) {
-        k93_beam_client_destroy(clientToDestroy);
+        if (clientToDestroy) {
+            k93_beam_client_destroy(clientToDestroy);
+        }
     }
 
     [_stateLock lock];
-    _workerRunning = NO;
-    /* Scrub credential copy in local profile snapshot */
-    volatile uint8_t *cred = (volatile uint8_t *)_profile.credential_key;
-    for (size_t i = 0u; i < sizeof(_profile.credential_key); i++) {
-        cred[i] = 0u;
+    if (!onWorkerThread) {
+        _workerRunning = NO;
     }
-    memset(&_pinCtx, 0, sizeof(_pinCtx));
+    /* Scrub credential copy in local profile snapshot */
+    k93_beam_backend_secure_zero(&_profile, sizeof(_profile));
+    k93_beam_backend_secure_zero(&_pinCtx, sizeof(_pinCtx));
     _still444Active = NO;
     self.negotiatedWidth = 0u;
     self.negotiatedHeight = 0u;
@@ -492,22 +537,43 @@ static void *k93_beam_worker_entry(void *arg) {
         return;
     }
 
+    errno = 0;
     int crc = k93_beam_client_connect(client, hostBuf, port);
+    int savedErrno = errno;
     if (crc != K93_BEAM_OK) {
         [_stateLock lock];
         BOOL stopping = _stopRequested;
         [_stateLock unlock];
         if (!stopping) {
             K93DeskErrorCode code = K93DeskErrorConnectionFailed;
+            NSString *msg = nil;
             if (crc == K93_BEAM_ERR_AUTH) {
                 code = K93DeskErrorAuthFailed;
+                msg = [NSString stringWithFormat:@"K93Beam authentication or TLS verification failed (%s:%u)",
+                       hostBuf, (unsigned)port];
             } else if (crc == K93_BEAM_ERR_TIMEOUT) {
                 code = K93DeskErrorTimeout;
-            } else if (crc == K93_BEAM_ERR_BOUNDS || crc == K93_BEAM_ERR_BAD_MAGIC) {
+                msg = [NSString stringWithFormat:@"K93Beam connect timed out (%s:%u)",
+                       hostBuf, (unsigned)port];
+            } else if (crc == K93_BEAM_ERR_REJECTED) {
+                code = K93DeskErrorAuthFailed;
+                msg = [NSString stringWithFormat:@"K93Beam host rejected session (%s:%u)",
+                       hostBuf, (unsigned)port];
+            } else if (crc == K93_BEAM_ERR_BOUNDS || crc == K93_BEAM_ERR_BAD_MAGIC ||
+                       crc == K93_BEAM_ERR_UNSUPPORTED_VER) {
                 code = K93DeskErrorProtocolViolation;
+                msg = [NSString stringWithFormat:@"K93Beam protocol mismatch (%s)",
+                       k93_beam_status_str(crc)];
+            } else if (crc == K93_BEAM_ERR_IO && savedErrno != 0 && savedErrno != EINPROGRESS) {
+                msg = [NSString stringWithFormat:@"K93Beam connect to %s:%u failed: %s",
+                       hostBuf, (unsigned)port, strerror(savedErrno)];
+            } else if (crc == K93_BEAM_ERR_IO) {
+                msg = [NSString stringWithFormat:@"K93Beam connection refused or unreachable (%s:%u)",
+                       hostBuf, (unsigned)port];
+            } else {
+                msg = [NSString stringWithFormat:@"K93Beam connect failed (%s)",
+                       k93_beam_status_str(crc)];
             }
-            NSString *msg = [NSString stringWithFormat:@"K93Beam connect failed (%s)",
-                             k93_beam_status_str(crc)];
             [self notifyErrorCode:code description:msg];
         }
         return;
@@ -552,7 +618,9 @@ static void *k93_beam_worker_entry(void *arg) {
         }
 
         K93BeamPacketView pkt;
+        errno = 0;
         int prc = k93_beam_client_poll(client, 25u, &pkt);
+        int pollErrno = errno;
         if (prc == 1) {
             @autoreleasepool {
                 [self handlePacket:&pkt client:client];
@@ -566,9 +634,16 @@ static void *k93_beam_worker_entry(void *arg) {
                     [self setConnectionState:K93_DESK_STATE_DISCONNECTED
                                      message:@"Remote host closed K93Beam session"];
                 } else {
-                    NSString *errMsg = [NSString stringWithFormat:@"K93Beam stream error (%s)",
-                                        k93_beam_status_str(prc)];
-                    [self notifyErrorCode:K93DeskErrorConnectionFailed description:errMsg];
+                    K93DeskErrorCode pcode = K93DeskErrorConnectionFailed;
+                    if (prc == K93_BEAM_ERR_TIMEOUT) {
+                        pcode = K93DeskErrorTimeout;
+                    } else if (prc == K93_BEAM_ERR_BOUNDS || prc == K93_BEAM_ERR_BAD_MAGIC) {
+                        pcode = K93DeskErrorProtocolViolation;
+                    }
+                    NSString *errMsg = (prc == K93_BEAM_ERR_IO && pollErrno != 0 && pollErrno != EINPROGRESS)
+                        ? [NSString stringWithFormat:@"K93Beam transport error: %s", strerror(pollErrno)]
+                        : [NSString stringWithFormat:@"K93Beam stream error (%s)", k93_beam_status_str(prc)];
+                    [self notifyErrorCode:pcode description:errMsg];
                 }
             }
             break;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-K93Desk v1.0.0 - Dual-Compiler Host C99 Test Suite, Loopback Protocol Verifier & 10-Gate Runner.
+K93Desk v1.1.0 - Dual-Compiler Host C99 Test Suite, Loopback Protocol Verifier & 10-Gate Runner.
 
 1. Compile-checks every .c file under src/ with BOTH clang and gcc using
    `-std=c99 -Wall -Wextra -Werror`.
@@ -378,7 +378,7 @@ def run_gates(kit_dir: Path, require_binary: bool) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="K93Desk v1.0.0 dual-compiler host test & 10-gate runner")
+    parser = argparse.ArgumentParser(description="K93Desk v1.1.0 dual-compiler host test & 10-gate runner")
     parser.add_argument("--kit-dir", default=str(DEFAULT_KIT_DIR), help="Path to K93ApplianceKit root")
     parser.add_argument("--skip-gates", action="store_true", help="Skip scripts/k93_gates.py")
     parser.add_argument("--require-binary", action="store_true", help="Require build/K93Desk.app/K93Desk for Gate 9")

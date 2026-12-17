@@ -28,6 +28,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1680,6 +1681,7 @@ int k93_rd_encode_clipboard(const char *utf8_text,
 
 struct K93RDClient {
     K93RDConfig     cfg;
+    pthread_mutex_t fd_mu;
     K93TLSStream   *stream;
     int             raw_fd;
     int             wake_fd;
@@ -1711,6 +1713,13 @@ struct K93RDClient {
     char            last_error[K93_DESK_STATUS_MSG_MAX];
 };
 
+static bool k93_rd_is_interrupted(K93RDClient *c) {
+    if (!c) {
+        return true;
+    }
+    return (__sync_fetch_and_or(&c->interrupted, 0) != 0);
+}
+
 static void k93_rd_set_err(K93RDClient *c, const char *msg) {
     if (!c || !msg) {
         return;
@@ -1725,7 +1734,7 @@ static int k93_rd_read_exact(K93RDClient *c, void *buf, size_t len) {
     uint8_t *dst = (uint8_t *)buf;
     size_t got = 0u;
     while (got < len) {
-        if (c->interrupted) {
+        if (k93_rd_is_interrupted(c)) {
             return K93_RD_ERR_CLOSED;
         }
         ssize_t n = k93_stream_read(c->stream, dst + got, len - got);
@@ -2471,12 +2480,19 @@ static int k93_rd_connect_hbbr_relay(K93RDClient *c,
     K93TLSStreamConfig scfg;
     k93_tls_config_init(&scfg, false);
     scfg.timeout_ms = c->cfg.timeout_ms;
-    int rc = k93_stream_connect(host_buf, eff_port, &scfg, &c->stream);
-    if (rc != K93_STREAM_OK) {
+    K93TLSStream *relay_stream = NULL;
+    int rc = k93_stream_connect(host_buf, eff_port, &scfg, &relay_stream);
+    if (rc != K93_STREAM_OK || !relay_stream) {
         k93_rd_set_err(c, "Failed to connect to hbbr relay server");
         return (rc == K93_STREAM_ERR_TIMEOUT) ? K93_RD_ERR_TIMEOUT : K93_RD_ERR_RELAY;
     }
-    c->raw_fd = k93_stream_get_fd(c->stream);
+    pthread_mutex_lock(&c->fd_mu);
+    c->stream = relay_stream;
+    c->raw_fd = k93_stream_get_fd(relay_stream);
+    pthread_mutex_unlock(&c->fd_mu);
+    if (k93_rd_is_interrupted(c)) {
+        return K93_RD_ERR_CLOSED;
+    }
 
     uint8_t rr_buf[512];
     size_t rr_len = 0u;
@@ -2562,6 +2578,10 @@ K93RDClient *k93_rd_client_create(const K93RDConfig *cfg) {
     if (!c) {
         return NULL;
     }
+    if (pthread_mutex_init(&c->fd_mu, NULL) != 0) {
+        free(c);
+        return NULL;
+    }
     c->cfg = *cfg;
     c->raw_fd = -1;
     c->wake_fd = -1;
@@ -2571,20 +2591,29 @@ K93RDClient *k93_rd_client_create(const K93RDConfig *cfg) {
     return c;
 }
 
-void k93_rd_disconnect(K93RDClient *client) {
+static void k93_rd_reset_transport(K93RDClient *client) {
     if (!client) {
         return;
     }
-    client->interrupted = 1;
     client->connected = false;
     client->relayed = false;
     client->cipher_active = false;
     k93_rd_secure_zero(client->session_key, sizeof(client->session_key));
+    pthread_mutex_lock(&client->fd_mu);
+    client->raw_fd = -1;
     if (client->stream) {
         k93_stream_close(client->stream);
         client->stream = NULL;
     }
-    client->raw_fd = -1;
+    pthread_mutex_unlock(&client->fd_mu);
+}
+
+void k93_rd_disconnect(K93RDClient *client) {
+    if (!client) {
+        return;
+    }
+    (void)__sync_lock_test_and_set(&client->interrupted, 1);
+    k93_rd_reset_transport(client);
 }
 
 void k93_rd_client_destroy(K93RDClient *client) {
@@ -2595,6 +2624,7 @@ void k93_rd_client_destroy(K93RDClient *client) {
     k93_rd_secure_zero(client->cfg.password, sizeof(client->cfg.password));
     k93_rd_secure_zero(client->cfg.preshared_key, sizeof(client->cfg.preshared_key));
     k93_rd_secure_zero(client->cfg.licence_key, sizeof(client->cfg.licence_key));
+    pthread_mutex_destroy(&client->fd_mu);
     free(client);
 }
 
@@ -2602,11 +2632,13 @@ void k93_rd_interrupt(K93RDClient *client) {
     if (!client) {
         return;
     }
-    client->interrupted = 1;
+    (void)__sync_lock_test_and_set(&client->interrupted, 1);
+    pthread_mutex_lock(&client->fd_mu);
     int fd = client->raw_fd;
     if (fd >= 0) {
         (void)shutdown(fd, SHUT_RDWR);
     }
+    pthread_mutex_unlock(&client->fd_mu);
 }
 
 void k93_rd_set_wake_fd(K93RDClient *client, int wake_fd) {
@@ -2620,8 +2652,11 @@ int k93_rd_connect(K93RDClient *client) {
     if (!client) {
         return K93_RD_ERR_INVALID;
     }
-    k93_rd_disconnect(client);
-    client->interrupted = 0;
+    if (k93_rd_is_interrupted(client)) {
+        k93_rd_set_err(client, "RustDesk connection cancelled");
+        return K93_RD_ERR_CLOSED;
+    }
+    k93_rd_reset_transport(client);
 
     if (client->cfg.mode == K93_RD_MODE_DIRECT_LAN) {
         if (client->cfg.host[0] == '\0') {
@@ -2632,12 +2667,20 @@ int k93_rd_connect(K93RDClient *client) {
         K93TLSStreamConfig scfg;
         k93_tls_config_init(&scfg, false);
         scfg.timeout_ms = client->cfg.timeout_ms;
-        int rc = k93_stream_connect(client->cfg.host, port, &scfg, &client->stream);
-        if (rc != K93_STREAM_OK) {
+        K93TLSStream *stream = NULL;
+        int rc = k93_stream_connect(client->cfg.host, port, &scfg, &stream);
+        if (rc != K93_STREAM_OK || !stream) {
             k93_rd_set_err(client, "Direct TCP connection to RustDesk/SubnetDesk host failed");
             return (rc == K93_STREAM_ERR_TIMEOUT) ? K93_RD_ERR_TIMEOUT : K93_RD_ERR_IO;
         }
-        client->raw_fd = k93_stream_get_fd(client->stream);
+        pthread_mutex_lock(&client->fd_mu);
+        client->stream = stream;
+        client->raw_fd = k93_stream_get_fd(stream);
+        pthread_mutex_unlock(&client->fd_mu);
+        if (k93_rd_is_interrupted(client)) {
+            k93_rd_reset_transport(client);
+            return K93_RD_ERR_CLOSED;
+        }
     } else {
         /* hbbs rendezvous + direct or hbbr relay */
         const char *hbbs = (client->cfg.rendezvous_host[0] != '\0')
@@ -2699,8 +2742,17 @@ int k93_rd_connect(K93RDClient *client) {
             K93TLSStreamConfig scfg;
             k93_tls_config_init(&scfg, false);
             scfg.timeout_ms = (client->cfg.timeout_ms > 3000u) ? 3000u : client->cfg.timeout_ms;
-            if (k93_stream_connect(phr.peer_ip, phr.peer_port, &scfg, &client->stream) == K93_STREAM_OK) {
-                client->raw_fd = k93_stream_get_fd(client->stream);
+            K93TLSStream *direct_stream = NULL;
+            if (k93_stream_connect(phr.peer_ip, phr.peer_port, &scfg, &direct_stream) == K93_STREAM_OK &&
+                direct_stream != NULL) {
+                pthread_mutex_lock(&client->fd_mu);
+                client->stream = direct_stream;
+                client->raw_fd = k93_stream_get_fd(direct_stream);
+                pthread_mutex_unlock(&client->fd_mu);
+                if (k93_rd_is_interrupted(client)) {
+                    k93_rd_reset_transport(client);
+                    return K93_RD_ERR_CLOSED;
+                }
                 direct_ok = true;
             }
         }
@@ -2748,7 +2800,7 @@ int k93_rd_connect(K93RDClient *client) {
 
     int hrc = k93_rd_session_handshake(client);
     if (hrc != K93_RD_OK) {
-        k93_rd_disconnect(client);
+        k93_rd_reset_transport(client);
         return hrc;
     }
     return K93_RD_OK;
@@ -2758,18 +2810,29 @@ int k93_rd_attach_fd_and_handshake(K93RDClient *client, int fd, bool take_owners
     if (!client || fd < 0) {
         return K93_RD_ERR_INVALID;
     }
-    k93_rd_disconnect(client);
-    client->interrupted = 0;
+    if (k93_rd_is_interrupted(client)) {
+        k93_rd_set_err(client, "RustDesk connection cancelled");
+        return K93_RD_ERR_CLOSED;
+    }
+    k93_rd_reset_transport(client);
 
-    int rc = k93_stream_attach_fd(fd, take_ownership, client->cfg.timeout_ms, &client->stream);
-    if (rc != K93_STREAM_OK) {
+    K93TLSStream *stream = NULL;
+    int rc = k93_stream_attach_fd(fd, take_ownership, client->cfg.timeout_ms, &stream);
+    if (rc != K93_STREAM_OK || !stream) {
         return K93_RD_ERR_IO;
     }
+    pthread_mutex_lock(&client->fd_mu);
+    client->stream = stream;
     client->raw_fd = fd;
+    pthread_mutex_unlock(&client->fd_mu);
+    if (k93_rd_is_interrupted(client)) {
+        k93_rd_reset_transport(client);
+        return K93_RD_ERR_CLOSED;
+    }
 
     rc = k93_rd_session_handshake(client);
     if (rc != K93_RD_OK) {
-        k93_rd_disconnect(client);
+        k93_rd_reset_transport(client);
         return rc;
     }
     return K93_RD_OK;
@@ -2779,7 +2842,7 @@ int k93_rd_poll_message(K93RDClient *client, uint32_t timeout_ms) {
     if (!client || !client->connected || !client->stream) {
         return K93_RD_ERR_CLOSED;
     }
-    if (client->interrupted) {
+    if (k93_rd_is_interrupted(client)) {
         return K93_RD_ERR_CLOSED;
     }
 

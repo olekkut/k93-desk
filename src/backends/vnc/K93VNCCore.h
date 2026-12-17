@@ -1,13 +1,14 @@
 /*
  * K93VNCCore.h
- * K93Desk v1.0.0 - Pure C99 RFB 3.8 (VNC) Client Engine (MIT License)
+ * K93Desk v1.1.0 - Pure C99 RFB 3.8 / 3.889 (VNC & Apple ARD) Client Engine (MIT License)
  *
  * Supports:
- * - RFB 3.3 / 3.7 / 3.8 handshake over K93TLSStream
+ * - RFB 3.3 / 3.7 / 3.8 / 3.889 (macOS Screen Sharing) handshake over K93TLSStream
  * - Security types: None (1), VNCAuth DES (2, RFB bit-reversed key),
  *   VeNCrypt (19) TLSNone / TLSVnc / TLSPlain / X509None / X509Vnc / X509Plain
- *   via Mbed TLS 3.6.8 STARTTLS upgrade
- * - Encodings: Raw (0), CopyRect (1), RRE (2), Zlib (6), Tight (7)
+ *   via Mbed TLS 3.6.8 STARTTLS upgrade, and Apple Remote Desktop / ARD (30)
+ *   Diffie-Hellman + MD5 + AES-128-ECB credential encryption
+ * - Encodings: Raw (0), CopyRect (1), RRE (2), Hextile (5), Zlib (6), Tight (7)
  *   (solid/basic/copy/palette/gradient/zlib/JPEG), ZRLE (16),
  *   DesktopSize (-223), ExtendedDesktopSize (-308)
  * - Input & Clipboard: KeyEvent (X11 keysyms), PointerEvent, ClientCutText /
@@ -42,6 +43,7 @@ extern "C" {
 #define K93_VNC_MAX_JPEG_BYTES         (8u * 1024u * 1024u)
 #define K93_VNC_MAX_RRE_SUBRECTS       262144u
 #define K93_VNC_MAX_EXT_SCREENS        16u
+#define K93_VNC_ARD_MAX_KEY_LEN        512u
 #define K93_VNC_DEFAULT_TIMEOUT_MS     10000u
 
 typedef enum K93VNCStatus {
@@ -60,12 +62,13 @@ typedef enum K93VNCStatus {
     K93_VNC_ERR_JPEG       = -12
 } K93VNCStatus;
 
-/* RFB Security Types (RFC 6143 + VeNCrypt) */
+/* RFB Security Types (RFC 6143 + VeNCrypt + Apple Remote Desktop) */
 typedef enum K93VNCSecurityType {
     K93_VNC_SEC_INVALID  = 0,
     K93_VNC_SEC_NONE     = 1,
     K93_VNC_SEC_VNCAUTH  = 2,
-    K93_VNC_SEC_VENCRYPT = 19
+    K93_VNC_SEC_VENCRYPT = 19,
+    K93_VNC_SEC_ARD      = 30
 } K93VNCSecurityType;
 
 /* VeNCrypt 0.2 Subtypes */
@@ -85,6 +88,7 @@ typedef enum K93VNCEncoding {
     K93_VNC_ENC_RAW                   = 0,
     K93_VNC_ENC_COPYRECT              = 1,
     K93_VNC_ENC_RRE                   = 2,
+    K93_VNC_ENC_HEXTILE               = 5,
     K93_VNC_ENC_ZLIB                  = 6,
     K93_VNC_ENC_TIGHT                 = 7,
     K93_VNC_ENC_ZRLE                  = 16,
@@ -172,6 +176,12 @@ typedef int (*k93_vnc_tls_upgrade_cb)(K93VNCClient *client,
                                       uint32_t vencrypt_subtype,
                                       void *user_ctx);
 
+/*
+ * Optional connection-stage status callback (e.g., TCP connect, RFB handshake,
+ * Apple ARD Type 30 auth, initial framebuffer request).
+ */
+typedef void (*k93_vnc_stage_cb)(const char *stage_msg, void *user_ctx);
+
 typedef struct K93VNCCallbacks {
     k93_vnc_dirty_rect_cb  on_dirty_rect;
     k93_vnc_resize_cb      on_desktop_resize;
@@ -180,6 +190,7 @@ typedef struct K93VNCCallbacks {
     k93_vnc_jpeg_decode_cb on_decode_jpeg;
     k93_vnc_tls_upgrade_cb on_tls_upgrade;
     void                  *user_ctx;
+    k93_vnc_stage_cb       on_stage;
 } K93VNCCallbacks;
 
 typedef struct K93VNCConfig {
@@ -290,6 +301,43 @@ void     k93_vnc_des_encrypt_block(const uint8_t key8[8],
 void     k93_vnc_auth_response(const char *password,
                                const uint8_t challenge[16],
                                uint8_t response[16]);
+
+/*
+ * Computes unsigned big-endian (base^exp) mod mod, left-zero-padded to exact
+ * `out_len` bytes. Uses Mbed TLS mbedtls_mpi when HAVE_MBEDTLS=1 and a
+ * 32-bit-safe pure-C99 Montgomery/binary big-int implementation otherwise.
+ * Returns K93_VNC_OK (0) on success or negative K93VNCStatus on error.
+ */
+int      k93_vnc_ard_modexp(const uint8_t *base,
+                            size_t base_len,
+                            const uint8_t *exp,
+                            size_t exp_len,
+                            const uint8_t *mod,
+                            size_t mod_len,
+                            uint8_t *out,
+                            size_t out_len);
+
+/* FIPS 197 AES-128 single-block ECB encrypt/decrypt (16-byte key & block). */
+void     k93_vnc_aes128_ecb_encrypt_block(const uint8_t key[16],
+                                          const uint8_t in[16],
+                                          uint8_t out[16]);
+void     k93_vnc_aes128_ecb_decrypt_block(const uint8_t key[16],
+                                          const uint8_t in[16],
+                                          uint8_t out[16]);
+
+/*
+ * Apple Remote Desktop (ARD Type 30) 128-byte credential encryption:
+ *   aes_key[16] = MD5(shared_secret[0..secret_len-1])
+ *   plain[0..63]   = NUL-terminated username (max 63 chars + NUL + padding)
+ *   plain[64..127] = NUL-terminated password (max 63 chars + NUL + padding)
+ *   out_ciphertext = AES-128-ECB(aes_key, plain) over 8 x 16-byte blocks.
+ * Returns K93_VNC_OK (0) on success or negative K93VNCStatus on error.
+ */
+int      k93_vnc_ard_encrypt_credentials(const uint8_t *shared_secret,
+                                         size_t secret_len,
+                                         const char *username,
+                                         const char *password,
+                                         uint8_t out_ciphertext[128]);
 
 /* Parses 12-byte RFB protocol banner "RFB MMM.mmm\n". Returns 0 on success. */
 int      k93_vnc_parse_protocol_version(const uint8_t raw12[12],

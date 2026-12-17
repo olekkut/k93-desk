@@ -14,11 +14,111 @@
 #include "backends/beam/K93BeamProto.h"
 #import <K93ApplianceKit.h>
 
+#include <arpa/inet.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+@interface K93DeskSelfTestStateObserver : NSObject <K93DeskSessionManagerDelegate> {
+    NSLock *_lock;
+    BOOL _sawConnecting;
+    BOOL _sawError;
+    BOOL _sawDisconnectedAfterError;
+    BOOL _sawStreaming;
+    NSString *_lastError;
+}
+@property (nonatomic, assign, readonly) BOOL sawConnecting;
+@property (nonatomic, assign, readonly) BOOL sawError;
+@property (nonatomic, assign, readonly) BOOL sawDisconnectedAfterError;
+@property (nonatomic, assign, readonly) BOOL sawStreaming;
+@property (nonatomic, copy, readonly, nullable) NSString *lastError;
+@end
+
+@implementation K93DeskSelfTestStateObserver
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = [[NSLock alloc] init];
+    }
+    return self;
+}
+
+- (BOOL)sawConnecting {
+    [_lock lock];
+    BOOL v = _sawConnecting;
+    [_lock unlock];
+    return v;
+}
+
+- (BOOL)sawError {
+    [_lock lock];
+    BOOL v = _sawError;
+    [_lock unlock];
+    return v;
+}
+
+- (BOOL)sawDisconnectedAfterError {
+    [_lock lock];
+    BOOL v = _sawDisconnectedAfterError;
+    [_lock unlock];
+    return v;
+}
+
+- (BOOL)sawStreaming {
+    [_lock lock];
+    BOOL v = _sawStreaming;
+    [_lock unlock];
+    return v;
+}
+
+- (nullable NSString *)lastError {
+    [_lock lock];
+    NSString *v = [_lastError copy];
+    [_lock unlock];
+    return v;
+}
+
+- (void)sessionManager:(K93DeskSessionManager *)manager
+        didChangeState:(K93DeskConnectionState)state
+              protocol:(K93DeskProtocolKind)protocol
+               message:(nullable NSString *)message {
+    (void)manager;
+    (void)protocol;
+    [_lock lock];
+    if (state == K93_DESK_STATE_CONNECTING) {
+        _sawConnecting = YES;
+    } else if (state == K93_DESK_STATE_ERROR) {
+        _sawError = YES;
+        if (message.length > 0) {
+            _lastError = [message copy];
+        }
+    } else if (state == K93_DESK_STATE_DISCONNECTED) {
+        if (_sawError) {
+            _sawDisconnectedAfterError = YES;
+        }
+    } else if (state == K93_DESK_STATE_STREAMING) {
+        _sawStreaming = YES;
+    }
+    [_lock unlock];
+}
+
+- (void)sessionManager:(K93DeskSessionManager *)manager
+     didEncounterError:(NSError *)error {
+    (void)manager;
+    [_lock lock];
+    _sawError = YES;
+    if (error.localizedDescription.length > 0) {
+        _lastError = [error.localizedDescription copy];
+    }
+    [_lock unlock];
+}
+
+@end
 
 static void k93_desk_st_tick_runloop(NSTimeInterval seconds) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
@@ -78,7 +178,7 @@ static void k93_desk_st_rd_h264_cb(const K93RDEncodedVideoFrame *frame, void *ct
 
 + (int)runSelfTest {
     K93DeskSelfTestSummary s = [self runSelfTestWithSummary];
-    return (s.failed == 0 && s.passed >= 80) ? 0 : 1;
+    return (s.failed == 0 && s.passed >= 90) ? 0 : 1;
 }
 
 + (K93DeskSelfTestSummary)runSelfTestWithSummary {
@@ -96,7 +196,7 @@ static void k93_desk_st_rd_h264_cb(const K93RDEncodedVideoFrame *frame, void *ct
         fflush(stdout);
     };
 
-    printf("=== K93Desk v1.0.0 Live Silicon Self-Test ===\n");
+    printf("=== K93Desk v1.1.0 Live Silicon Self-Test ===\n");
     fflush(stdout);
 
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -111,12 +211,37 @@ static void k93_desk_st_rd_h264_cb(const K93RDEncodedVideoFrame *frame, void *ct
 
         K93DeskHostProfile usbProf;
         k93_desk_host_profile_init_preset(&usbProf, K93_DESK_PRESET_FOUNDATION_SUNSHINE);
-        strncpy(usbProf.address, "192.168.1.99", sizeof(usbProf.address) - 1u);
+        strncpy(usbProf.address, "192.0.2.99", sizeof(usbProf.address) - 1u);
         assertCheck(usbProf.width == 1024u && usbProf.height == 768u && usbProf.fps == 60u,
                     @"Core.FoundationSunshine_1024x768_60fps");
         assertCheck(usbProf.wired_usb_loopback &&
                     strcmp(k93_desk_effective_host_address(&usbProf), "127.0.0.1") == 0,
                     @"Core.WiredUSB_overrides_127_0_0_1");
+
+        /* macOS Screen Sharing preset & URI endpoint sanitizer (v1.1.0) */
+        K93DeskHostProfile macPreset;
+        k93_desk_host_profile_init_preset(&macPreset, K93_DESK_PRESET_MACOS_SCREEN_SHARING);
+        assertCheck(macPreset.protocol == K93_DESK_PROTO_VNC &&
+                    macPreset.port == 5900u &&
+                    !macPreset.tls_enabled &&
+                    macPreset.still_444_refinement,
+                    @"Core.MacOSScreenSharing_preset_VNC_5900_noTLS_444");
+
+        char sanHost[K93_DESK_HOST_ADDR_MAX];
+        uint16_t sanPort = 5900u;
+        BOOL sanVncOk = (k93_desk_sanitize_host_endpoint("vnc://192.0.2.111/", sanHost, sizeof(sanHost), &sanPort) == 0 &&
+                         strcmp(sanHost, "192.0.2.111") == 0 && sanPort == 5900u);
+        sanPort = 3389u;
+        BOOL sanRdpOk = (k93_desk_sanitize_host_endpoint("rdp://10.0.0.5:3390/", sanHost, sizeof(sanHost), &sanPort) == 0 &&
+                         strcmp(sanHost, "10.0.0.5") == 0 && sanPort == 3390u);
+        assertCheck(sanVncOk && sanRdpOk, @"HostStore.sanitize_URI_vnc_and_rdp");
+
+        BOOL sanInvOk = (k93_desk_sanitize_host_endpoint("", sanHost, sizeof(sanHost), &sanPort) == -1 &&
+                         k93_desk_sanitize_host_endpoint("vnc://", sanHost, sizeof(sanHost), &sanPort) == -1 &&
+                         k93_desk_sanitize_host_endpoint("host:99999", sanHost, sizeof(sanHost), &sanPort) == -1 &&
+                         k93_desk_sanitize_host_endpoint("host:0", sanHost, sizeof(sanHost), &sanPort) == -1 &&
+                         k93_desk_sanitize_host_endpoint("host:abc", sanHost, sizeof(sanHost), &sanPort) == -1);
+        assertCheck(sanInvOk, @"HostStore.sanitize_URI_rejects_invalid");
 
         K93DeskHostStore store;
         k93_desk_host_store_init(&store);
@@ -170,7 +295,7 @@ static void k93_desk_st_rd_h264_cb(const K93RDEncodedVideoFrame *frame, void *ct
     @autoreleasepool {
         K93DeskHostProfile prof;
         k93_desk_host_profile_init_preset(&prof, K93_DESK_PRESET_VIBEPOLLO);
-        strncpy(prof.address, "192.168.1.50", sizeof(prof.address) - 1u);
+        strncpy(prof.address, "198.51.100.50", sizeof(prof.address) - 1u);
         K93MoonlightConfig cfg;
         k93_ml_config_from_profile(&prof, &cfg);
         assertCheck(cfg.width == 1024u && cfg.height == 768u && cfg.request_virtual_display,
@@ -349,6 +474,59 @@ static void k93_desk_st_rd_h264_cb(const K93RDEncodedVideoFrame *frame, void *ct
 
         assertCheck(k93_vnc_unicode_to_keysym('A') == 'A' && k93_vnc_unicode_to_keysym(0x20ACu) == 0x010020ACu,
                     @"VNC.unicode_to_X11_keysym");
+
+        /* macOS Screen Sharing RFB 003.889 + Apple ARD Type 30 crypto on-device */
+        int majMac = 0, minMac = 0;
+        uint8_t macResp[12];
+        BOOL rfb889Ok = (k93_vnc_parse_protocol_version((const uint8_t *)"RFB 003.889\n", &majMac, &minMac) == 0 &&
+                         majMac == 3 && minMac == 889);
+        k93_vnc_format_protocol_version(3, 889, macResp);
+        rfb889Ok = rfb889Ok && (memcmp(macResp, "RFB 003.008\n", 12u) == 0);
+        assertCheck(rfb889Ok, @"VNC.parse_and_format_RFB_3_889");
+
+        uint8_t ardPrime[64], ardPrivA[64], ardPrivB[64], ardPubA[64], ardPubB[64], ardSecA[64], ardSecB[64];
+        memset(ardPrime, 0xFF, sizeof(ardPrime));
+        ardPrime[62] = 0xFDu; ardPrime[63] = 0xC7u; /* 2^512 - 569 prime */
+        for (size_t i = 0; i < 64u; i++) {
+            ardPrivA[i] = (uint8_t)((i * 7u + 19u) & 0xFFu);
+            ardPrivB[i] = (uint8_t)((i * 13u + 41u) & 0xFFu);
+        }
+        ardPrivA[0] = 0x3Au; ardPrivB[0] = 0x5Bu;
+        const uint8_t ardGen[2] = { 0x00u, 0x02u };
+        BOOL ardDhOk = (k93_vnc_ard_modexp(ardGen, 2u, ardPrivA, 64u, ardPrime, 64u, ardPubA, 64u) == 0 &&
+                        k93_vnc_ard_modexp(ardGen, 2u, ardPrivB, 64u, ardPrime, 64u, ardPubB, 64u) == 0 &&
+                        k93_vnc_ard_modexp(ardPubB, 64u, ardPrivA, 64u, ardPrime, 64u, ardSecA, 64u) == 0 &&
+                        k93_vnc_ard_modexp(ardPubA, 64u, ardPrivB, 64u, ardPrime, 64u, ardSecB, 64u) == 0 &&
+                        memcmp(ardSecA, ardSecB, 64u) == 0);
+        assertCheck(ardDhOk, @"VNC.ARD_512bit_DH_modexp_agreement");
+
+        const uint8_t aesKey[16] = {
+            0x10u,0x11u,0x12u,0x13u,0x14u,0x15u,0x16u,0x17u,
+            0x18u,0x19u,0x1Au,0x1Bu,0x1Cu,0x1Du,0x1Eu,0x1Fu
+        };
+        const uint8_t aesPt[16] = { 'K','9','3','D','e','s','k','A','R','D','B','l','o','c','k','!' };
+        const uint8_t aesExp[16] = {
+            0xF6u,0x45u,0xD3u,0x95u,0xF7u,0x8Cu,0x74u,0xEDu,
+            0xA4u,0x11u,0xB7u,0x00u,0x75u,0x4Fu,0x22u,0xFDu
+        };
+        uint8_t aesCt[16], aesDec[16];
+        k93_vnc_aes128_ecb_encrypt_block(aesKey, aesPt, aesCt);
+        k93_vnc_aes128_ecb_decrypt_block(aesKey, aesCt, aesDec);
+        uint8_t ardCt[128], ardPlain[128], ardKey[16];
+        BOOL ardEncOk = (memcmp(aesCt, aesExp, 16u) == 0 &&
+                         memcmp(aesDec, aesPt, 16u) == 0 &&
+                         k93_vnc_ard_encrypt_credentials(ardSecA, sizeof(ardSecA), "testmac", "ard-pass-11", ardCt) == 0);
+        if (ardEncOk) {
+            k93_md5(ardSecA, sizeof(ardSecA), ardKey);
+            for (size_t blk = 0; blk < 128u; blk += 16u) {
+                k93_vnc_aes128_ecb_decrypt_block(ardKey, ardCt + blk, ardPlain + blk);
+            }
+            ardEncOk = (memchr(ardPlain, '\0', 64u) != NULL &&
+                        strcmp((const char *)ardPlain, "testmac") == 0 &&
+                        memchr(ardPlain + 64u, '\0', 64u) != NULL &&
+                        strcmp((const char *)(ardPlain + 64u), "ard-pass-11") == 0);
+        }
+        assertCheck(ardEncOk, @"VNC.ARD_AES128_ECB_and_credentials_roundtrip");
     }
 
     /* 5. RustDesk Self-Hosted H.264 Engine (10 assertions) */
@@ -560,6 +738,66 @@ static void k93_desk_st_rd_h264_cb(const K93RDEncodedVideoFrame *frame, void *ct
         assertCheck([mgr isProtocolEnabled:K93_DESK_PROTO_MOONLIGHT] &&
                     [mgr isProtocolEnabled:K93_DESK_PROTO_BEAM],
                     @"PluginRegistry.resetAllToDefaults");
+
+        /* Honest state machine: closed loopback port transitions CONNECTING -> ERROR -> DISCONNECTED, NEVER LIVE */
+        uint16_t closedPort = 0u;
+        int probeFd = socket(AF_INET, SOCK_STREAM, 0);
+        if (probeFd >= 0) {
+            struct sockaddr_in saddr;
+            memset(&saddr, 0, sizeof(saddr));
+            saddr.sin_family = AF_INET;
+            saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            saddr.sin_port = 0;
+            if (bind(probeFd, (struct sockaddr *)&saddr, sizeof(saddr)) == 0) {
+                socklen_t slen = sizeof(saddr);
+                if (getsockname(probeFd, (struct sockaddr *)&saddr, &slen) == 0) {
+                    closedPort = ntohs(saddr.sin_port);
+                }
+            }
+            close(probeFd);
+        }
+
+        K93DeskSelfTestStateObserver *obs = [[K93DeskSelfTestStateObserver alloc] init];
+        mgr.delegate = obs;
+
+        K93DeskHostProfile closedProf;
+        k93_desk_host_profile_init_preset(&closedProf, K93_DESK_PRESET_MACOS_SCREEN_SHARING);
+        strncpy(closedProf.name, "Closed Loopback", sizeof(closedProf.name) - 1u);
+        strncpy(closedProf.address, "127.0.0.1", sizeof(closedProf.address) - 1u);
+        closedProf.port = (closedPort != 0u) ? closedPort : 59999u;
+
+        NSError *connErr = nil;
+        BOOL started = [mgr connectToHost:&closedProf error:&connErr];
+        BOOL notFakeLiveAtStart = (started && !mgr.isStreaming);
+        assertCheck(notFakeLiveAtStart, @"SessionManager.connect_never_fake_LIVE_before_handshake");
+
+        NSDate *waitEnd = [NSDate dateWithTimeIntervalSinceNow:3.5];
+        while ([waitEnd timeIntervalSinceNow] > 0.0) {
+            if (obs.sawError &&
+                obs.sawDisconnectedAfterError &&
+                mgr.connectionState == K93_DESK_STATE_DISCONNECTED &&
+                mgr.activeBackend == nil &&
+                !mgr.hasActiveSession) {
+                break;
+            }
+            usleep(15000);
+        }
+
+        assertCheck(obs.sawConnecting && obs.sawError && obs.sawDisconnectedAfterError && !obs.sawStreaming,
+                    @"SessionManager.closed_port_CONNECTING_ERROR_DISCONNECTED_never_LIVE");
+        assertCheck(!mgr.isStreaming && !mgr.isConnecting && !mgr.hasActiveSession &&
+                    mgr.activeBackend == nil && mgr.connectionState == K93_DESK_STATE_DISCONNECTED,
+                    @"SessionManager.clean_teardown_after_closed_port_error");
+        assertCheck(mgr.lastErrorMessage.length > 0 && mgr.recentConnectionLog.count > 0,
+                    @"SessionManager.preserves_lastErrorMessage_and_connectionLog");
+
+        K93DeskHostProfile lastAttempted;
+        memset(&lastAttempted, 0, sizeof(lastAttempted));
+        BOOL gotLast = [mgr getLastAttemptedProfile:&lastAttempted];
+        [mgr clearLastError];
+        assertCheck(gotLast && lastAttempted.port == closedProf.port && mgr.lastErrorMessage == nil,
+                    @"SessionManager.getLastAttemptedProfile_and_clearLastError");
+        mgr.delegate = nil;
     }
 
     /* 8. UI Shell, Hosts, Canvas, Protocols, Diagnostics, GLES2 & VideoToolbox (18 assertions on main thread) */
@@ -582,6 +820,13 @@ static void k93_desk_st_rd_h264_cb(const K93RDEncodedVideoFrame *frame, void *ct
         assertCheck(shell.tabItems.count == 4, @"UI.Shell_has_4_tabs");
         assertCheck(fabs(shell.diagnosticsVC.topContentInset - 76.0) < 0.5,
                     @"UI.Diagnostics_topContentInset_76pt");
+
+        /* First-launch Hosts VC starts cleanly empty (zero fake pre-seeded hosts) */
+        assertCheck(k93_desk_host_store_count([shell.hostsVC hostStorePointer]) == 0u,
+                    @"UI.Hosts_first_launch_cleanly_empty_0_hosts");
+        [shell.hostsVC seedDemoHostsIfEmpty];
+        assertCheck(k93_desk_host_store_count([shell.hostsVC hostStorePointer]) >= 5u,
+                    @"UI.Hosts_seedDemoHostsIfEmpty_populates_previews");
 
         [shell selectTabAtIndex:1];
         assertCheck(shell.selectedIndex == 1 && shell.selectedViewController == shell.canvasVC,
@@ -748,6 +993,7 @@ static void k93_desk_st_rd_h264_cb(const K93RDEncodedVideoFrame *frame, void *ct
         [stage addSubview:shell.view];
         [shell endAppearanceTransition];
         [shell selectTabAtIndex:0];
+        [shell.hostsVC seedDemoHostsIfEmpty];
         [shell.view setNeedsLayout];
         [shell.view layoutIfNeeded];
         k93_desk_st_tick_runloop(0.08);
@@ -777,6 +1023,7 @@ static void k93_desk_st_rd_h264_cb(const K93RDEncodedVideoFrame *frame, void *ct
         [stage addSubview:shell.view];
         [shell endAppearanceTransition];
         [shell selectTabAtIndex:0];
+        [shell.hostsVC seedDemoHostsIfEmpty];
         [shell.view setNeedsLayout];
         [shell.view layoutIfNeeded];
         k93_desk_st_tick_runloop(0.06);

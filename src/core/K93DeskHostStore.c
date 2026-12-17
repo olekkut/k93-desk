@@ -100,6 +100,301 @@ static bool k93_desk_is_hex_sha256(const char *s) {
     return true;
 }
 
+static bool k93_desk_is_ascii_space(unsigned char c) {
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f');
+}
+
+static unsigned char k93_desk_ascii_lower(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') {
+        return (unsigned char)(c + ('a' - 'A'));
+    }
+    return c;
+}
+
+static bool k93_desk_has_prefix_ci(const char *s, size_t len, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (len < plen) {
+        return false;
+    }
+    for (size_t i = 0u; i < plen; i++) {
+        if (k93_desk_ascii_lower((unsigned char)s[i]) != (unsigned char)prefix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool k93_desk_is_valid_ipv6_token(const char *s, size_t len) {
+    if (!s || len < 2u) {
+        return false;
+    }
+    bool saw_colon = false;
+    bool in_zone = false;
+    size_t zone_len = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!in_zone) {
+            if (c == '%') {
+                if (!saw_colon) {
+                    return false;
+                }
+                in_zone = true;
+                continue;
+            }
+            if (c == ':') {
+                saw_colon = true;
+                continue;
+            }
+            bool hex_or_dot = (c >= '0' && c <= '9') ||
+                              (c >= 'a' && c <= 'f') ||
+                              (c >= 'A' && c <= 'F') ||
+                              (c == '.');
+            if (!hex_or_dot) {
+                return false;
+            }
+        } else {
+            bool zone_ok = (c >= '0' && c <= '9') ||
+                           (c >= 'a' && c <= 'z') ||
+                           (c >= 'A' && c <= 'Z') ||
+                           (c == '-') || (c == '_') || (c == '.');
+            if (!zone_ok) {
+                return false;
+            }
+            zone_len++;
+        }
+    }
+    if (!saw_colon) {
+        return false;
+    }
+    if (in_zone && zone_len == 0u) {
+        return false;
+    }
+    return true;
+}
+
+static bool k93_desk_is_valid_sanitized_host(const char *s, size_t len) {
+    if (!s || len == 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20u || c >= 0x7Fu) {
+            return false;
+        }
+        if (c == '/' || c == '\\' || c == '?' || c == '#' ||
+            c == '@' || c == '[' || c == ']' || c == '"' ||
+            c == '\'' || c == '<' || c == '>' || c == ',' || c == ';') {
+            return false;
+        }
+    }
+    return true;
+}
+
+int k93_desk_sanitize_host_endpoint(const char *raw_input,
+                                    char *out_host,
+                                    size_t out_host_cap,
+                                    uint16_t *out_port) {
+    if (!raw_input || !out_host || out_host_cap < 2u) {
+        if (out_host && out_host_cap > 0u && out_host != raw_input) {
+            out_host[0] = '\0';
+        }
+        return -1;
+    }
+
+    const char *start = raw_input;
+    const char *end = raw_input + strlen(raw_input);
+
+    /* 1. Strip leading and trailing ASCII whitespace. */
+    while (start < end && k93_desk_is_ascii_space((unsigned char)*start)) {
+        start++;
+    }
+    while (end > start && k93_desk_is_ascii_space((unsigned char)end[-1])) {
+        end--;
+    }
+    if (start >= end) {
+        if (out_host != raw_input) {
+            out_host[0] = '\0';
+        }
+        return -1;
+    }
+
+    /* 2. Strip supported URI schemes case-insensitively. */
+    static const char * const kSchemes[] = {
+        "vnc://",
+        "rdp://",
+        "moonlight://",
+        "rustdesk://",
+        "k93beam://",
+        "https://",
+        "http://"
+    };
+    for (size_t i = 0u; i < sizeof(kSchemes) / sizeof(kSchemes[0]); i++) {
+        size_t slen = strlen(kSchemes[i]);
+        if (k93_desk_has_prefix_ci(start, (size_t)(end - start), kSchemes[i])) {
+            start += slen;
+            break;
+        }
+    }
+    if (start >= end) {
+        if (out_host != raw_input) {
+            out_host[0] = '\0';
+        }
+        return -1;
+    }
+
+    /* 3. Strip trailing /path, ?query, or #fragment (including lone trailing '/'). */
+    for (const char *p = start; p < end; p++) {
+        if (*p == '/' || *p == '?' || *p == '#') {
+            end = p;
+            break;
+        }
+    }
+    if (start >= end) {
+        if (out_host != raw_input) {
+            out_host[0] = '\0';
+        }
+        return -1;
+    }
+
+    /* 4. Strip optional userinfo@ prefix (using the last '@' in authority). */
+    const char *last_at = NULL;
+    for (const char *p = start; p < end; p++) {
+        if (*p == '@') {
+            last_at = p;
+        }
+    }
+    if (last_at != NULL) {
+        if (last_at == start || last_at + 1 >= end) {
+            if (out_host != raw_input) {
+                out_host[0] = '\0';
+            }
+            return -1;
+        }
+        start = last_at + 1;
+    }
+
+    /* 5. Split host and optional explicit :port (supporting IPv6 [addr]:port). */
+    const char *host_start = start;
+    const char *host_end = end;
+    const char *port_start = NULL;
+    const char *port_end = NULL;
+    bool has_explicit_port = false;
+
+    if (*start == '[') {
+        const char *rbracket = NULL;
+        for (const char *p = start + 1; p < end; p++) {
+            if (*p == ']') {
+                rbracket = p;
+                break;
+            }
+        }
+        if (!rbracket || rbracket == start + 1) {
+            if (out_host != raw_input) {
+                out_host[0] = '\0';
+            }
+            return -1;
+        }
+        host_start = start + 1;
+        host_end = rbracket;
+        if (!k93_desk_is_valid_ipv6_token(host_start, (size_t)(host_end - host_start))) {
+            if (out_host != raw_input) {
+                out_host[0] = '\0';
+            }
+            return -1;
+        }
+        if (rbracket + 1 < end) {
+            if (rbracket[1] != ':') {
+                if (out_host != raw_input) {
+                    out_host[0] = '\0';
+                }
+                return -1;
+            }
+            port_start = rbracket + 2;
+            port_end = end;
+            has_explicit_port = true;
+        }
+    } else {
+        size_t colon_count = 0u;
+        const char *first_colon = NULL;
+        for (const char *p = start; p < end; p++) {
+            if (*p == ':') {
+                if (!first_colon) {
+                    first_colon = p;
+                }
+                colon_count++;
+            }
+        }
+        if (colon_count == 1u) {
+            host_start = start;
+            host_end = first_colon;
+            port_start = first_colon + 1;
+            port_end = end;
+            has_explicit_port = true;
+        } else if (colon_count >= 2u) {
+            /* Unbracketed bare IPv6 literal (no port suffix). */
+            if (!k93_desk_is_valid_ipv6_token(start, (size_t)(end - start))) {
+                if (out_host != raw_input) {
+                    out_host[0] = '\0';
+                }
+                return -1;
+            }
+            host_start = start;
+            host_end = end;
+        }
+    }
+
+    /* 6. Parse & range-check explicit port (1..65535) if present. */
+    uint16_t parsed_port = 0u;
+    if (has_explicit_port) {
+        if (!port_start || !port_end || port_start >= port_end) {
+            if (out_host != raw_input) {
+                out_host[0] = '\0';
+            }
+            return -1;
+        }
+        uint32_t acc = 0u;
+        for (const char *p = port_start; p < port_end; p++) {
+            if (*p < '0' || *p > '9') {
+                if (out_host != raw_input) {
+                    out_host[0] = '\0';
+                }
+                return -1;
+            }
+            acc = acc * 10u + (uint32_t)(*p - '0');
+            if (acc > 65535u) {
+                if (out_host != raw_input) {
+                    out_host[0] = '\0';
+                }
+                return -1;
+            }
+        }
+        if (acc == 0u) {
+            if (out_host != raw_input) {
+                out_host[0] = '\0';
+            }
+            return -1;
+        }
+        parsed_port = (uint16_t)acc;
+    }
+
+    /* 7. Validate final host token and capacity. */
+    size_t host_len = (size_t)(host_end - host_start);
+    if (host_len == 0u || host_len >= out_host_cap ||
+        !k93_desk_is_valid_sanitized_host(host_start, host_len)) {
+        if (out_host != raw_input) {
+            out_host[0] = '\0';
+        }
+        return -1;
+    }
+
+    memmove(out_host, host_start, host_len);
+    out_host[host_len] = '\0';
+    if (has_explicit_port && out_port != NULL) {
+        *out_port = parsed_port;
+    }
+    return 0;
+}
+
 void k93_desk_host_profile_clamp(K93DeskHostProfile *profile) {
     if (!profile) {
         return;
@@ -114,6 +409,23 @@ void k93_desk_host_profile_clamp(K93DeskHostProfile *profile) {
     profile->credential_key[K93_DESK_HOST_CRED_MAX - 1u] = '\0';
     profile->relay_host[K93_DESK_HOST_RELAY_MAX - 1u] = '\0';
     profile->cert_fingerprint_sha256[K93_DESK_CERT_FP_HEX_MAX - 1u] = '\0';
+
+    /* Automatically clean raw URIs (e.g. vnc://host/ or rdp://host:3390/) */
+    if (profile->address[0] != '\0') {
+        char sanitized_host[K93_DESK_HOST_ADDR_MAX];
+        uint16_t parsed_port = 0u;
+        if (k93_desk_sanitize_host_endpoint(profile->address,
+                                            sanitized_host,
+                                            sizeof(sanitized_host),
+                                            &parsed_port) == 0) {
+            /* Zero old buffer first so any stripped userinfo@ secrets never linger past NUL. */
+            k93_desk_secure_zero(profile->address, sizeof(profile->address));
+            k93_desk_copy_str(profile->address, sizeof(profile->address), sanitized_host);
+            if (parsed_port != 0u) {
+                profile->port = parsed_port;
+            }
+        }
+    }
 
     if ((int)profile->preset < 0 || profile->preset >= K93_DESK_PRESET_COUNT) {
         profile->preset = K93_DESK_PRESET_K93BEAM_LAN;
@@ -224,13 +536,23 @@ int k93_desk_host_profile_validate(const K93DeskHostProfile *profile,
     }
 
     if (!profile->wired_usb_loopback) {
-        if (!k93_desk_str_is_valid_host_token(profile->address)) {
+        char sanitized_host[K93_DESK_HOST_ADDR_MAX];
+        if (k93_desk_sanitize_host_endpoint(profile->address,
+                                            sanitized_host,
+                                            sizeof(sanitized_host),
+                                            NULL) != 0) {
             k93_desk_set_err(err_buf, err_cap, "valid host IP, hostname, or peer ID is required");
             return -1;
         }
-    } else if (profile->address[0] != '\0' && !k93_desk_str_is_valid_host_token(profile->address)) {
-        k93_desk_set_err(err_buf, err_cap, "host address contains invalid whitespace or control characters");
-        return -1;
+    } else if (profile->address[0] != '\0') {
+        char sanitized_host[K93_DESK_HOST_ADDR_MAX];
+        if (k93_desk_sanitize_host_endpoint(profile->address,
+                                            sanitized_host,
+                                            sizeof(sanitized_host),
+                                            NULL) != 0) {
+            k93_desk_set_err(err_buf, err_cap, "host address contains invalid URI, port, or characters");
+            return -1;
+        }
     }
 
     if (profile->relay_host[0] != '\0' && !k93_desk_str_is_valid_host_token(profile->relay_host)) {
@@ -288,12 +610,12 @@ int k93_desk_host_store_seed_defaults(K93DeskHostStore *store) {
         uint16_t          vnc_companion;
         bool              favorite;
     } seeds[] = {
-        { K93_DESK_PRESET_K93BEAM_LAN,          "Workstation K93Beam",  "192.168.1.10", 0u,    true  },
-        { K93_DESK_PRESET_VIBEPOLLO,            "Gaming Rig Vibepollo", "192.168.1.20", 5900u, true  },
-        { K93_DESK_PRESET_WINDOWS_RDP,          "Windows 11 Desktop",   "192.168.1.30", 0u,    false },
-        { K93_DESK_PRESET_WAYVNC,               "Linux Wayland 4:4:4",  "192.168.1.40", 0u,    false },
-        { K93_DESK_PRESET_SUBNETDESK,           "RustDesk LAN Peer",    "192.168.1.50", 0u,    false },
-        { K93_DESK_PRESET_FOUNDATION_SUNSHINE,  "USB Wired iPad Desk",  "127.0.0.1",    5900u, false }
+        { K93_DESK_PRESET_K93BEAM_LAN,          "Workstation K93Beam",  "192.0.2.10", 0u,    true  },
+        { K93_DESK_PRESET_VIBEPOLLO,            "Gaming Rig Vibepollo", "192.0.2.20", 5900u, true  },
+        { K93_DESK_PRESET_WINDOWS_RDP,          "Windows 11 Desktop",   "192.0.2.30", 0u,    false },
+        { K93_DESK_PRESET_WAYVNC,               "Linux Wayland 4:4:4",  "192.0.2.40", 0u,    false },
+        { K93_DESK_PRESET_SUBNETDESK,           "RustDesk LAN Peer",    "192.0.2.50", 0u,    false },
+        { K93_DESK_PRESET_FOUNDATION_SUNSHINE,  "USB Wired iPad Desk",  "127.0.0.1",  5900u, false }
     };
 
     for (size_t i = 0u; i < sizeof(seeds) / sizeof(seeds[0]); i++) {

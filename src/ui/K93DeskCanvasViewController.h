@@ -36,6 +36,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, copy, nullable) void (^onRequestKioskFullscreen)(BOOL fullscreen);
 @property (nonatomic, copy, nullable) void (^onRequestOpenHostsTab)(void);
+@property (nonatomic, copy, nullable) void (^onRequestEditHost)(NSString * _Nullable hostId);
 @property (nonatomic, copy, nullable) void (^onSessionStateMessage)(NSString *message, NSString * _Nullable iconName);
 
 - (instancetype)initWithSessionManager:(K93DeskSessionManager *)sessionManager

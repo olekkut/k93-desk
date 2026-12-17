@@ -47,7 +47,7 @@ static void test_endpoint_identity_and_crypto(void) {
     /* Foundation-Sunshine Wired USB 127.0.0.1 override */
     K93DeskHostProfile prof;
     k93_desk_host_profile_init_preset(&prof, K93_DESK_PRESET_FOUNDATION_SUNSHINE);
-    strncpy(prof.address, "192.168.1.77", sizeof(prof.address) - 1u);
+    strncpy(prof.address, "192.0.2.77", sizeof(prof.address) - 1u);
     prof.wired_usb_loopback = true;
     prof.usb_loopback_port = 47989u;
 
@@ -174,7 +174,7 @@ static void test_xml_and_rtsp_parsers(void) {
     k93_ml_identity_init(&id, "0123456789abcdef");
     K93DeskHostProfile prof;
     k93_desk_host_profile_init_preset(&prof, K93_DESK_PRESET_VIBEPOLLO);
-    strncpy(prof.address, "192.168.1.50", sizeof(prof.address) - 1u);
+    strncpy(prof.address, "192.0.2.50", sizeof(prof.address) - 1u);
     K93MoonlightConfig cfg;
     k93_ml_config_from_profile(&prof, &cfg);
 
