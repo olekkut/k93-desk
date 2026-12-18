@@ -3,7 +3,7 @@
 
 /*
  * K93RDPCore.h
- * K93Desk v1.0.0 - Clean-Room Pure-C99 Microsoft RDP & IronRDP Client Engine
+ * K93Desk v1.3.0 - Clean-Room Pure-C99 Microsoft RDP & IronRDP Client Engine
  *
  * Target: Apple iPad 2 (iPad2,4, armv7 32-bit, iOS 8.4.1, 1024x768 1x IPS LCD)
  * Compatible servers: Windows RDP, macrdp, ClawTank, hypr-rdp, waydesk, wayshare
@@ -14,6 +14,7 @@
  *   - Hard caps on allocations (zero unbounded allocations from peer input)
  *   - Secure zeroing of passwords, NTLM hashes, and session keys; zero secret logging
  *   - Single-pass RDPGFX AVC420 H.264 only (explicitly disables dual-pass AVC444)
+ *   - Shared K93ApplianceKit v2.0.0 STARTTLS (k93_stream_upgrade_tls) & TLS-aware poll
  */
 
 #include <stdbool.h>

@@ -6,28 +6,16 @@
 
 #include "backends/rdp/K93RDPCore.h"
 #include "core/K93Crypto.h"
-#include "net/K93CABundle.h"
 #include "video/K93H264Parser.h"
 
 #include <errno.h>
 #include <limits.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
-
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-#include <pthread.h>
-#include <psa/crypto.h>
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/entropy.h>
-#include <mbedtls/error.h>
-#include <mbedtls/ssl.h>
-#include <mbedtls/x509_crt.h>
-#endif
 
 /* =========================================================================
  * Internal Constants & Limits
@@ -86,7 +74,7 @@
 #define K93_RDP_CLIPRDR_CF_UNICODETEXT    13u
 
 #define K93_RDP_ZGFX_HIST_SIZE     65536u
-#define K93_RDP_DEFAULT_TIMEOUT_MS 15000u
+#define K93_RDP_DEFAULT_TIMEOUT_MS 5000u
 
 /* =========================================================================
  * Overflow-Safe & Secret-Zeroing Primitives
@@ -3824,14 +3812,6 @@ struct K93RDPClient {
     K93RDPClientCallbacks cb;
     K93TLSStream         *stream;
 
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-    mbedtls_entropy_context  entropy;
-    mbedtls_ctr_drbg_context ctr_drbg;
-    mbedtls_ssl_context      ssl;
-    mbedtls_ssl_config       conf;
-    mbedtls_x509_crt         ca_crt;
-    bool                     tls_ctx_init;
-#endif
     bool     tls_active;
     uint8_t  peer_pubkey_bits[1024];
     size_t   peer_pubkey_len;
@@ -3880,9 +3860,32 @@ struct K93RDPClient {
     uint64_t dirty_rects_received;
     uint64_t bytes_received;
     uint64_t bytes_sent;
+    float    rtt_ms;
+    bool     has_rtt_sample;
+    uint64_t pending_rtt_req_us;
     bool     using_h264;
     char     last_error[160];
 };
+
+static void rdp_record_rtt_sample(K93RDPClient *c, uint64_t start_us, uint64_t end_us) {
+    if (!c || start_us == 0u || end_us < start_us) {
+        return;
+    }
+    uint64_t diff_us = end_us - start_us;
+    if (diff_us > 15000000ULL) {
+        return;
+    }
+    float sample_ms = (diff_us > 0u) ? ((float)((double)diff_us / 1000.0)) : 0.5f;
+    if (sample_ms < 0.1f) {
+        sample_ms = 0.1f;
+    }
+    if (!c->has_rtt_sample) {
+        c->rtt_ms = sample_ms;
+        c->has_rtt_sample = true;
+    } else {
+        c->rtt_ms = 0.75f * c->rtt_ms + 0.25f * sample_ms;
+    }
+}
 
 static void rdp_set_err(K93RDPClient *c, const char *msg) {
     if (!c || !msg) {
@@ -3921,158 +3924,21 @@ static int rdp_ensure_buf(uint8_t **buf, size_t *cap, size_t need, size_t hard_m
     return K93_RDP_OK;
 }
 
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-static pthread_once_t g_rdp_psa_once = PTHREAD_ONCE_INIT;
-static psa_status_t   g_rdp_psa_rc = PSA_ERROR_GENERIC_ERROR;
-
-static void rdp_psa_init_once(void) {
-    g_rdp_psa_rc = psa_crypto_init();
-}
-
-static int rdp_mbedtls_bio_send(void *ctx, const unsigned char *buf, size_t len) {
-    K93RDPClient *c = (K93RDPClient *)ctx;
-    if (!c || !c->stream) {
-        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
-    }
-    ssize_t n = k93_stream_write(c->stream, buf, len);
-    if (n >= 0) {
-        return (int)n;
-    }
-    if (n == K93_STREAM_ERR_TIMEOUT) {
-        return MBEDTLS_ERR_SSL_TIMEOUT;
-    }
-    return MBEDTLS_ERR_SSL_CONN_EOF;
-}
-
-static int rdp_mbedtls_bio_recv(void *ctx, unsigned char *buf, size_t len) {
-    K93RDPClient *c = (K93RDPClient *)ctx;
-    if (!c || !c->stream) {
-        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
-    }
-    ssize_t n = k93_stream_read(c->stream, buf, len);
-    if (n > 0) {
-        return (int)n;
-    }
-    if (n == 0) {
-        return MBEDTLS_ERR_SSL_CONN_EOF;
-    }
-    if (n == K93_STREAM_ERR_TIMEOUT) {
-        return MBEDTLS_ERR_SSL_TIMEOUT;
-    }
-    return MBEDTLS_ERR_SSL_CONN_EOF;
-}
-
-static int rdp_ca_load_cb(const char *pem, size_t pem_len, void *user_ctx) {
-    mbedtls_x509_crt *crt = (mbedtls_x509_crt *)user_ctx;
-    if (crt && pem && pem_len > 0u) {
-        (void)mbedtls_x509_crt_parse(crt, (const unsigned char *)pem, pem_len + 1u);
-    }
-    return 0;
-}
-
 static void rdp_tls_teardown(K93RDPClient *c) {
     if (!c) {
         return;
-    }
-    if (c->tls_ctx_init) {
-        if (c->tls_active && c->stream) {
-            (void)mbedtls_ssl_close_notify(&c->ssl);
-        }
-        mbedtls_x509_crt_free(&c->ca_crt);
-        mbedtls_ssl_free(&c->ssl);
-        mbedtls_ssl_config_free(&c->conf);
-        mbedtls_ctr_drbg_free(&c->ctr_drbg);
-        mbedtls_entropy_free(&c->entropy);
-        c->tls_ctx_init = false;
     }
     c->tls_active = false;
     k93_rdp_secure_zero(c->peer_pubkey_bits, sizeof(c->peer_pubkey_bits));
     c->peer_pubkey_len = 0u;
 }
 
-static int rdp_tls_upgrade(K93RDPClient *c) {
-    if (!c || !c->stream) {
-        return K93_RDP_ERR_INVALID_ARG;
-    }
-    pthread_once(&g_rdp_psa_once, rdp_psa_init_once);
-    if (g_rdp_psa_rc != PSA_SUCCESS) {
-        rdp_set_err(c, "TLS PSA crypto init failed");
-        return K93_RDP_ERR_TLS;
-    }
-
-    rdp_tls_teardown(c);
-    mbedtls_entropy_init(&c->entropy);
-    mbedtls_ctr_drbg_init(&c->ctr_drbg);
-    mbedtls_ssl_init(&c->ssl);
-    mbedtls_ssl_config_init(&c->conf);
-    mbedtls_x509_crt_init(&c->ca_crt);
-    c->tls_ctx_init = true;
-
-    const char *pers = "k93desk_rdp_tls";
-    int mret = mbedtls_ctr_drbg_seed(&c->ctr_drbg, mbedtls_entropy_func, &c->entropy,
-                                     (const unsigned char *)pers, strlen(pers));
-    if (mret == 0) {
-        mret = mbedtls_ssl_config_defaults(&c->conf,
-                                           MBEDTLS_SSL_IS_CLIENT,
-                                           MBEDTLS_SSL_TRANSPORT_STREAM,
-                                           MBEDTLS_SSL_PRESET_DEFAULT);
-    }
-    if (mret != 0) {
-        rdp_set_err(c, "TLS config init failed");
-        rdp_tls_teardown(c);
-        return K93_RDP_ERR_TLS;
-    }
-
-    mbedtls_ssl_conf_authmode(&c->conf,
-                              c->cfg.allow_self_signed
-                                  ? MBEDTLS_SSL_VERIFY_OPTIONAL
-                                  : MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->ctr_drbg);
-
-    (void)k93_ca_foreach_effective_cert(c->cfg.certs_dir, rdp_ca_load_cb, &c->ca_crt, NULL);
-    mbedtls_ssl_conf_ca_chain(&c->conf, &c->ca_crt, NULL);
-
-    mret = mbedtls_ssl_setup(&c->ssl, &c->conf);
-    if (mret == 0 && c->cfg.host[0] != '\0') {
-        mret = mbedtls_ssl_set_hostname(&c->ssl, c->cfg.host);
-    }
-    if (mret != 0) {
-        rdp_set_err(c, "TLS setup failed");
-        rdp_tls_teardown(c);
-        return K93_RDP_ERR_TLS;
-    }
-
-    mbedtls_ssl_set_bio(&c->ssl, c, rdp_mbedtls_bio_send, rdp_mbedtls_bio_recv, NULL);
-
-    while ((mret = mbedtls_ssl_handshake(&c->ssl)) != 0) {
-        if (mret != MBEDTLS_ERR_SSL_WANT_READ && mret != MBEDTLS_ERR_SSL_WANT_WRITE) {
-            rdp_set_err(c, (mret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED)
-                               ? "TLS certificate verification failed"
-                               : "TLS handshake failed");
-            rdp_tls_teardown(c);
-            return K93_RDP_ERR_TLS;
-        }
-    }
-
-    if (!c->cfg.allow_self_signed && mbedtls_ssl_get_verify_result(&c->ssl) != 0u) {
-        rdp_set_err(c, "TLS certificate verify result non-zero");
-        rdp_tls_teardown(c);
-        return K93_RDP_ERR_TLS;
-    }
-
-    const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&c->ssl);
-    if (!peer || !peer->raw.p || peer->raw.len == 0u) {
-        rdp_set_err(c, "Missing peer TLS certificate");
-        rdp_tls_teardown(c);
-        return K93_RDP_ERR_TLS;
-    }
-
-    uint8_t sha256[32];
-    char sha256_hex[65];
-    k93_sha256(peer->raw.p, peer->raw.len, sha256);
-    if (k93_hex_encode(sha256, 32u, sha256_hex, sizeof(sha256_hex)) != 0) {
-        rdp_tls_teardown(c);
-        return K93_RDP_ERR_TLS;
+static int rdp_tls_fingerprint_bridge(const uint8_t sha256[32],
+                                      const char sha256_hex[65],
+                                      void *user_ctx) {
+    K93RDPClient *c = (K93RDPClient *)user_ctx;
+    if (!c || !sha256 || !sha256_hex) {
+        return -1;
     }
 
     if (c->cfg.pinned_cert_sha256[0] != '\0') {
@@ -4084,49 +3950,85 @@ static int rdp_tls_upgrade(K93RDPClient *c) {
             exp_len != 32u ||
             k93_ct_memcmp(sha256, expected, 32u) != 0) {
             rdp_set_err(c, "Peer certificate SHA-256 pin mismatch");
-            rdp_tls_teardown(c);
-            return K93_RDP_ERR_TLS_PIN;
+            return -1;
         }
     }
 
     if (c->cb.on_tls_fingerprint) {
         if (c->cb.on_tls_fingerprint(sha256, sha256_hex, c->cb.user_ctx) != 0) {
             rdp_set_err(c, "Peer certificate rejected by TOFU callback");
-            rdp_tls_teardown(c);
-            return K93_RDP_ERR_TLS_PIN;
+            return -1;
         }
     }
 
+    return 0;
+}
+
+static int rdp_tls_upgrade(K93RDPClient *c) {
+    if (!c || !c->stream) {
+        return K93_RDP_ERR_INVALID_ARG;
+    }
+    rdp_tls_teardown(c);
+    c->last_error[0] = '\0';
+
+    K93TLSStreamConfig tcfg;
+    k93_tls_config_init(&tcfg, true);
+    tcfg.allow_self_signed = c->cfg.allow_self_signed;
+    tcfg.timeout_ms = (c->cfg.timeout_ms > 0u) ? c->cfg.timeout_ms : K93_RDP_DEFAULT_TIMEOUT_MS;
+    tcfg.sni_hostname = (c->cfg.host[0] != '\0') ? c->cfg.host : NULL;
+    tcfg.certs_dir = c->cfg.certs_dir;
+    tcfg.fingerprint_cb = rdp_tls_fingerprint_bridge;
+    tcfg.fingerprint_ctx = c;
+
+    int src = k93_stream_upgrade_tls(c->stream, tcfg.sni_hostname, &tcfg);
+    if (src != K93_STREAM_OK) {
+        if (src == K93_STREAM_ERR_UNSUPPORTED) {
+            rdp_set_err(c, "TLS requested but Mbed TLS is not enabled in this build");
+            return K93_RDP_ERR_UNSUPPORTED;
+        }
+        if (src == K93_STREAM_ERR_TLS_PIN) {
+            if (c->last_error[0] != '\0') {
+                return K93_RDP_ERR_TLS_PIN;
+            }
+            rdp_set_err(c, "Missing peer TLS certificate");
+            return K93_RDP_ERR_TLS;
+        }
+        if (src == K93_STREAM_ERR_TLS_VERIFY) {
+            rdp_set_err(c, "TLS certificate verification failed");
+            return K93_RDP_ERR_TLS;
+        }
+        if (src == K93_STREAM_ERR_TLS_MISMATCH) {
+            rdp_set_err(c, "TLS handshake mismatch: peer may not support RDP STARTTLS");
+            return K93_RDP_ERR_TLS;
+        }
+        if (src == K93_STREAM_ERR_TIMEOUT) {
+            rdp_set_err(c, "TLS handshake timed out");
+            return K93_RDP_ERR_TIMEOUT;
+        }
+        const char *detail = k93_stream_last_error(c->stream);
+        rdp_set_err(c, (detail && detail[0] != '\0') ? detail : "TLS handshake failed");
+        return K93_RDP_ERR_TLS;
+    }
+
     /* Extract peer SubjectPublicKeyInfo BIT STRING for CredSSP NLA binding */
-    if (peer->pk_raw.p && peer->pk_raw.len > 0u) {
+    uint8_t spki_buf[2048];
+    size_t spki_len = 0u;
+    if (k93_stream_get_peer_pk_der(c->stream, spki_buf, sizeof(spki_buf), &spki_len) == K93_STREAM_OK &&
+        spki_len > 0u) {
         const uint8_t *bits = NULL;
         size_t bits_len = 0u;
-        if (k93_rdp_x509_extract_pubkey_bits(peer->pk_raw.p, peer->pk_raw.len,
+        if (k93_rdp_x509_extract_pubkey_bits(spki_buf, spki_len,
                                              &bits, &bits_len) == K93_RDP_OK &&
             bits_len <= sizeof(c->peer_pubkey_bits)) {
             memcpy(c->peer_pubkey_bits, bits, bits_len);
             c->peer_pubkey_len = bits_len;
         }
     }
+    k93_rdp_secure_zero(spki_buf, sizeof(spki_buf));
 
-    c->tls_active = true;
+    c->tls_active = k93_stream_is_tls(c->stream);
     return K93_RDP_OK;
 }
-#else
-static void rdp_tls_teardown(K93RDPClient *c) {
-    if (!c) {
-        return;
-    }
-    c->tls_active = false;
-    k93_rdp_secure_zero(c->peer_pubkey_bits, sizeof(c->peer_pubkey_bits));
-    c->peer_pubkey_len = 0u;
-}
-
-static int rdp_tls_upgrade(K93RDPClient *c) {
-    rdp_set_err(c, "TLS requested but Mbed TLS is not enabled in this build");
-    return K93_RDP_ERR_UNSUPPORTED;
-}
-#endif
 
 static int rdp_io_write_all(K93RDPClient *c, const uint8_t *buf, size_t len) {
     if (!c || !c->stream) {
@@ -4135,33 +4037,18 @@ static int rdp_io_write_all(K93RDPClient *c, const uint8_t *buf, size_t len) {
     if (len == 0u) {
         return K93_RDP_OK;
     }
-    if (!c->tls_active) {
-        int rc = k93_stream_write_all(c->stream, buf, len);
-        if (rc == K93_STREAM_OK) {
-            c->bytes_sent += len;
-            return K93_RDP_OK;
-        }
-        return (rc == K93_STREAM_ERR_TIMEOUT) ? K93_RDP_ERR_TIMEOUT : K93_RDP_ERR_IO;
+    int rc = k93_stream_write_all(c->stream, buf, len);
+    if (rc == K93_STREAM_OK) {
+        c->bytes_sent += len;
+        return K93_RDP_OK;
     }
-
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-    size_t sent = 0u;
-    while (sent < len) {
-        int n = mbedtls_ssl_write(&c->ssl, buf + sent, len - sent);
-        if (n > 0) {
-            sent += (size_t)n;
-            continue;
-        }
-        if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
-            continue;
-        }
-        return (n == MBEDTLS_ERR_SSL_TIMEOUT) ? K93_RDP_ERR_TIMEOUT : K93_RDP_ERR_IO;
+    if (rc == K93_STREAM_ERR_TIMEOUT) {
+        return K93_RDP_ERR_TIMEOUT;
     }
-    c->bytes_sent += len;
-    return K93_RDP_OK;
-#else
-    return K93_RDP_ERR_UNSUPPORTED;
-#endif
+    if (rc == K93_STREAM_ERR_CLOSED) {
+        return K93_RDP_ERR_CLOSED;
+    }
+    return K93_RDP_ERR_IO;
 }
 
 static int rdp_io_read_exact(K93RDPClient *c, uint8_t *buf, size_t len) {
@@ -4170,33 +4057,15 @@ static int rdp_io_read_exact(K93RDPClient *c, uint8_t *buf, size_t len) {
     }
     size_t got = 0u;
     while (got < len) {
-        if (!c->tls_active) {
-            ssize_t n = k93_stream_read(c->stream, buf + got, len - got);
-            if (n > 0) {
-                got += (size_t)n;
-                continue;
-            }
-            if (n == 0) return K93_RDP_ERR_CLOSED;
-            return (n == K93_STREAM_ERR_TIMEOUT) ? K93_RDP_ERR_TIMEOUT : K93_RDP_ERR_IO;
-        }
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-        int n = mbedtls_ssl_read(&c->ssl, buf + got, len - got);
+        ssize_t n = k93_stream_read(c->stream, buf + got, len - got);
         if (n > 0) {
             got += (size_t)n;
             continue;
         }
-        if (n == 0 || n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+        if (n == 0 || n == K93_STREAM_ERR_CLOSED) {
             return K93_RDP_ERR_CLOSED;
         }
-        if (n == MBEDTLS_ERR_SSL_WANT_READ ||
-            n == MBEDTLS_ERR_SSL_WANT_WRITE ||
-            n == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
-            continue;
-        }
-        return (n == MBEDTLS_ERR_SSL_TIMEOUT) ? K93_RDP_ERR_TIMEOUT : K93_RDP_ERR_IO;
-#else
-        return K93_RDP_ERR_UNSUPPORTED;
-#endif
+        return (n == K93_STREAM_ERR_TIMEOUT) ? K93_RDP_ERR_TIMEOUT : K93_RDP_ERR_IO;
     }
     c->bytes_received += len;
     return K93_RDP_OK;
@@ -4206,11 +4075,6 @@ static bool rdp_io_has_buffered(const K93RDPClient *c) {
     if (!c || !c->stream) {
         return false;
     }
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-    if (c->tls_active && mbedtls_ssl_get_bytes_avail(&c->ssl) > 0u) {
-        return true;
-    }
-#endif
     return k93_stream_has_pending(c->stream);
 }
 
@@ -5601,22 +5465,29 @@ static int rdp_handshake_on_stream(K93RDPClient *c) {
         }
     }
 
+    uint64_t t_x224_0 = rdp_now_us();
     int rc = k93_rdp_x224_build_conn_req(c->cfg.username, req_proto, buf, sizeof(buf), &out_len);
     if (rc != K93_RDP_OK) return rc;
     rc = rdp_io_write_all(c, buf, out_len);
     if (rc != K93_RDP_OK) return rc;
 
     rc = rdp_io_read_pdu(c, &is_fp, &in_len);
+    uint64_t t_x224_1 = rdp_now_us();
     if (rc != K93_RDP_OK || is_fp) {
         rdp_set_err(c, "Failed reading X.224 Connection Confirm");
         return (rc != K93_RDP_OK) ? rc : K93_RDP_ERR_PROTOCOL;
     }
+    rdp_record_rtt_sample(c, t_x224_0, t_x224_1);
 
     K93RDPX224Confirm conf;
     rc = k93_rdp_x224_parse_conn_confirm(c->pdu_buf, in_len, &conf);
     if (rc != K93_RDP_OK) {
-        rdp_set_err(c, conf.is_failure ? "RDP security negotiation rejected by host"
-                                       : "Invalid X.224 Connection Confirm");
+        if (conf.is_failure && (conf.failure_code == 5u || conf.failure_code == 6u)) {
+            rdp_set_err(c, "RDP server requires Network Level Authentication (username and password)");
+        } else {
+            rdp_set_err(c, conf.is_failure ? "RDP security negotiation rejected by host"
+                                           : "Invalid X.224 Connection Confirm");
+        }
         return rc;
     }
     rc = k93_rdp_validate_selected_protocol(req_proto, &conf);
@@ -5644,6 +5515,7 @@ static int rdp_handshake_on_stream(K93RDPClient *c) {
     }
 
     /* 3. MCS Connect-Initial / Connect-Response */
+    uint64_t t_mcs_0 = rdp_now_us();
     rc = k93_rdp_mcs_build_connect_initial(c->width, c->height, c->selected_protocol,
                                            "K93Desk", buf, sizeof(buf), &out_len);
     if (rc != K93_RDP_OK) return rc;
@@ -5651,7 +5523,9 @@ static int rdp_handshake_on_stream(K93RDPClient *c) {
     if (rc != K93_RDP_OK) return rc;
 
     rc = rdp_io_read_pdu(c, &is_fp, &in_len);
+    uint64_t t_mcs_1 = rdp_now_us();
     if (rc != K93_RDP_OK || is_fp) return (rc != K93_RDP_OK) ? rc : K93_RDP_ERR_PROTOCOL;
+    rdp_record_rtt_sample(c, t_mcs_0, t_mcs_1);
 
     const uint8_t *mcs = NULL;
     size_t mcs_len = 0u;
@@ -5688,12 +5562,15 @@ static int rdp_handshake_on_stream(K93RDPClient *c) {
     };
     for (size_t i = 0u; i < 5u; i++) {
         if (join_list[i] == 0u) continue;
+        uint64_t t_join_0 = rdp_now_us();
         rc = k93_rdp_mcs_build_channel_join(c->user_id, join_list[i], buf, sizeof(buf), &out_len);
         if (rc == K93_RDP_OK) rc = rdp_io_write_all(c, buf, out_len);
         if (rc != K93_RDP_OK) return rc;
 
         rc = rdp_io_read_pdu(c, &is_fp, &in_len);
+        uint64_t t_join_1 = rdp_now_us();
         if (rc != K93_RDP_OK || is_fp) return (rc != K93_RDP_OK) ? rc : K93_RDP_ERR_PROTOCOL;
+        rdp_record_rtt_sample(c, t_join_0, t_join_1);
         rc = k93_rdp_x224_unwrap_data(c->pdu_buf, in_len, &mcs, &mcs_len);
         uint16_t joined = 0u;
         if (rc == K93_RDP_OK) rc = k93_rdp_mcs_parse_channel_join_confirm(mcs, mcs_len, &joined);
@@ -5838,25 +5715,12 @@ int k93_rdp_client_poll(K93RDPClient *c, int timeout_ms) {
     }
 
     if (!rdp_io_has_buffered(c)) {
-        int fd = k93_stream_get_fd(c->stream);
-        if (fd < 0) {
-            return K93_RDP_ERR_CLOSED;
-        }
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr == 0) {
+        int wr = k93_stream_wait_readable(c->stream, timeout_ms);
+        if (wr == 0) {
             return 0;
         }
-        if (pr < 0) {
-            if (errno == EINTR) return 0;
-            return K93_RDP_ERR_IO;
-        }
-        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
-            (pfd.revents & POLLIN) == 0) {
-            return K93_RDP_ERR_CLOSED;
+        if (wr < 0) {
+            return (wr == K93_STREAM_ERR_CLOSED) ? K93_RDP_ERR_CLOSED : K93_RDP_ERR_IO;
         }
     }
 
@@ -5865,6 +5729,12 @@ int k93_rdp_client_poll(K93RDPClient *c, int timeout_ms) {
     int rc = rdp_io_read_pdu(c, &is_fp, &pdu_len);
     if (rc != K93_RDP_OK) {
         return rc;
+    }
+
+    if (c->pending_rtt_req_us != 0u) {
+        uint64_t now_us = rdp_now_us();
+        rdp_record_rtt_sample(c, c->pending_rtt_req_us, now_us);
+        c->pending_rtt_req_us = 0u;
     }
 
     if (is_fp) {
@@ -5936,7 +5806,11 @@ int k93_rdp_client_send_refresh_rect(K93RDPClient *c) {
     if (rc != K93_RDP_OK) {
         return rc;
     }
-    return rdp_send_mcs_channel(c, c->io_channel_id, pdu, pdu_len);
+    int wrc = rdp_send_mcs_channel(c, c->io_channel_id, pdu, pdu_len);
+    if (wrc == K93_RDP_OK) {
+        c->pending_rtt_req_us = rdp_now_us();
+    }
+    return wrc;
 }
 
 void k93_rdp_client_shutdown_socket(K93RDPClient *c) {
@@ -5971,6 +5845,7 @@ void k93_rdp_client_disconnect(K93RDPClient *c) {
     c->gfx_open = false;
     c->disp_open = false;
     c->using_h264 = false;
+    c->pending_rtt_req_us = 0u;
     k93_rdp_secure_zero(c->cfg.password, sizeof(c->cfg.password));
     c->state = K93_DESK_STATE_DISCONNECTED;
 }
@@ -5998,6 +5873,7 @@ void k93_rdp_client_get_stats(const K93RDPClient *c, K93DeskSessionStats *out_st
         return;
     }
     out_stats->state = c->state;
+    out_stats->rtt_ms = c->has_rtt_sample ? c->rtt_ms : 0.0f;
     out_stats->frames_received = c->frames_received;
     out_stats->dirty_rects_received = c->dirty_rects_received;
     out_stats->bytes_received = c->bytes_received;

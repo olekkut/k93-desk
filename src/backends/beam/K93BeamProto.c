@@ -1,11 +1,12 @@
 /*
  * K93BeamProto.c
- * K93Desk v1.0.0 - K93BM1 Ultra-Lean Wireless Monitor Binary Wire Protocol
+ * K93Desk v1.3.0 - K93BM1 Ultra-Lean Wireless Monitor Binary Wire Protocol
  *
  * Pure C99 implementation: zero ObjC/UIKit, zero iOS 9+ APIs, strict bounds
  * checks, 32-bit armv7 integer overflow safety, constant-time HMAC-SHA256
- * verification, zip-bomb-hardened miniz Zlib decompression, and zero logged
- * authentication tokens.
+ * verification, zip-bomb-hardened miniz Zlib decompression, bounded scratch
+ * buffer auto-reclamation, TLS-vs-plaintext mismatch diagnostics, and zero
+ * logged authentication tokens.
  */
 
 #ifndef __APPLE__
@@ -27,6 +28,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -138,9 +140,22 @@ const char *k93_beam_status_str(int status) {
         case K93_BEAM_ERR_CLOSED:          return "closed";
         case K93_BEAM_ERR_REJECTED:        return "rejected";
         case K93_BEAM_ERR_INCOMPLETE:      return "incomplete";
-        case K93_BEAM_ERR_FRAGMENT:        return "fragment_error";
-        default:                           return "unknown_error";
+        case K93_BEAM_ERR_FRAGMENT:         return "fragment_error";
+        case K93_BEAM_ERR_TLS:              return "tls_error";
+        case K93_BEAM_ERR_TLS_MISMATCH:     return "tls_mismatch";
+        case K93_BEAM_ERR_SERVER_NEEDS_TLS: return "server_needs_tls";
+        default:                            return "unknown_error";
     }
+}
+
+bool k93_beam_bytes_look_like_tls_record(const uint8_t *buf, size_t len) {
+    if (!buf || len < 5u) {
+        return false;
+    }
+    /* TLS record content types: ChangeCipherSpec(20), Alert(21), Handshake(22), AppData(23)
+     * Protocol major version 0x03, minor version 0x00..0x04 (SSL3..TLS1.3). */
+    return (buf[0] >= 0x14u && buf[0] <= 0x17u) &&
+           (buf[1] == 0x03u && buf[2] <= 0x04u);
 }
 
 const char *k93_beam_msg_type_str(uint8_t msg_type) {
@@ -1418,9 +1433,9 @@ int k93_beam_stream_write_packet(K93TLSStream *stream,
         return rc;
     }
 
-    /* Coalesce small control packets into one write to minimize TCP packets */
-    if (payload_len <= 256u) {
-        uint8_t small_pkt[K93_BEAM_HEADER_SIZE + 256u];
+    /* Coalesce control and small packets into one write to minimize TCP segments */
+    if (payload_len <= 1400u) {
+        uint8_t small_pkt[K93_BEAM_HEADER_SIZE + 1400u];
         memcpy(small_pkt, raw_hdr, K93_BEAM_HEADER_SIZE);
         if (payload_len > 0u) {
             memcpy(small_pkt + K93_BEAM_HEADER_SIZE, payload, payload_len);
@@ -1490,12 +1505,14 @@ struct K93BeamClient {
     uint32_t tx_seq;
     uint32_t session_id;
 
-    K93BeamWelcome     welcome;
-    K93BeamStats       stats;
-    K93BeamReassembler reasm;
-    bool               reasm_ready;
+    K93BeamWelcome            welcome;
+    K93BeamStats              stats;
+    K93BeamConnectDiagnostics diag;
+    K93BeamReassembler        reasm;
+    bool                      reasm_ready;
+    bool                      has_pong_rtt;
 
-    /* Lazy-allocated strictly bounded scratch buffers (freed on disconnect) */
+    /* Lazy-allocated strictly bounded scratch buffers (auto-trimmed above 512 KiB) */
     uint8_t *rx_buf;
     size_t   rx_cap;
     uint8_t *tile_buf;
@@ -1505,6 +1522,11 @@ struct K93BeamClient {
     uint64_t rate_window_start_us;
     uint64_t rate_window_bytes;
     uint32_t rate_window_frames;
+
+    /* Interruptible active socket FDs guarded by stats_mu (never blocks on io_mu) */
+    int      active_tcp_fd;
+    int      active_udp_fd;
+    bool     interrupted;
 
     pthread_mutex_t io_mu;
     pthread_mutex_t stats_mu;
@@ -1518,6 +1540,9 @@ static void k93_beam_enable_tcp_nodelay(K93TLSStream *stream) {
     if (fd >= 0) {
         int one = 1;
         (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof(one));
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+#endif
     }
 }
 
@@ -1531,16 +1556,19 @@ static int k93_beam_ensure_buf(uint8_t **buf, size_t *cap, size_t need, size_t h
     if (*buf && *cap >= need) {
         return K93_BEAM_OK;
     }
-    size_t new_cap = (*cap == 0u) ? 65536u : *cap;
-    while (new_cap < need) {
-        if (new_cap > hard_max / 2u) {
-            new_cap = hard_max;
-            break;
+    size_t new_cap = need;
+    if (need <= K93_BEAM_TILE_BUF_KEEP_MAX) {
+        new_cap = (*cap == 0u) ? 65536u : *cap;
+        while (new_cap < need) {
+            if (new_cap >= K93_BEAM_TILE_BUF_KEEP_MAX / 2u) {
+                new_cap = K93_BEAM_TILE_BUF_KEEP_MAX;
+                break;
+            }
+            new_cap *= 2u;
         }
-        new_cap *= 2u;
-    }
-    if (new_cap < need) {
-        new_cap = need;
+        if (new_cap < need) {
+            new_cap = need;
+        }
     }
     uint8_t *nb = (uint8_t *)realloc(*buf, new_cap);
     if (!nb) {
@@ -1549,6 +1577,22 @@ static int k93_beam_ensure_buf(uint8_t **buf, size_t *cap, size_t need, size_t h
     *buf = nb;
     *cap = new_cap;
     return K93_BEAM_OK;
+}
+
+static void k93_beam_trim_oversized_buffers_locked(K93BeamClient *c, bool force_all) {
+    if (!c) {
+        return;
+    }
+    if (c->tile_buf != NULL && (force_all || c->tile_cap > K93_BEAM_TILE_BUF_KEEP_MAX)) {
+        free(c->tile_buf);
+        c->tile_buf = NULL;
+        c->tile_cap = 0u;
+    }
+    if (c->rx_buf != NULL && (force_all || c->rx_cap > K93_BEAM_RX_BUF_KEEP_MAX)) {
+        free(c->rx_buf);
+        c->rx_buf = NULL;
+        c->rx_cap = 0u;
+    }
 }
 
 static int k93_beam_open_udp_rx(uint16_t *out_port) {
@@ -1658,12 +1702,22 @@ K93BeamClient *k93_beam_client_create(const K93BeamClientConfig *cfg) {
     c->cfg.sni_hostname = NULL;
 
     c->udp_fd = -1;
+    c->active_tcp_fd = -1;
+    c->active_udp_fd = -1;
+    c->interrupted = false;
     pthread_mutex_init(&c->io_mu, NULL);
     pthread_mutex_init(&c->stats_mu, NULL);
     return c;
 }
 
 static void k93_beam_client_cleanup_locked(K93BeamClient *c) {
+    pthread_mutex_lock(&c->stats_mu);
+    c->active_tcp_fd = -1;
+    c->active_udp_fd = -1;
+    c->connected = false;
+    memset(&c->welcome, 0, sizeof(c->welcome));
+    pthread_mutex_unlock(&c->stats_mu);
+
     if (c->stream) {
         k93_stream_close(c->stream);
         c->stream = NULL;
@@ -1683,10 +1737,6 @@ static void k93_beam_client_cleanup_locked(K93BeamClient *c) {
     free(c->tile_buf);
     c->tile_buf = NULL;
     c->tile_cap = 0u;
-    pthread_mutex_lock(&c->stats_mu);
-    c->connected = false;
-    memset(&c->welcome, 0, sizeof(c->welcome));
-    pthread_mutex_unlock(&c->stats_mu);
     c->session_id = 0u;
 }
 
@@ -1702,6 +1752,9 @@ static int k93_beam_client_handshake_locked(K93BeamClient *c) {
                 c->udp_fd         = ufd;
                 c->local_udp_port = port;
                 c->reasm_ready    = true;
+                pthread_mutex_lock(&c->stats_mu);
+                c->active_udp_fd  = ufd;
+                pthread_mutex_unlock(&c->stats_mu);
             } else {
                 close(ufd);
             }
@@ -1749,37 +1802,115 @@ static int k93_beam_client_handshake_locked(K93BeamClient *c) {
     hdr.payload_len = K93_BEAM_HELLO_PAYLOAD_SIZE;
     hdr.session_id  = 0u;
 
+    uint64_t hello_sent_us = k93_beam_now_us();
     rc = k93_beam_stream_write_packet(c->stream, &hdr, hello_payload, sizeof(hello_payload));
     if (rc != K93_BEAM_OK) {
+        pthread_mutex_lock(&c->stats_mu);
+        snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "handshake");
+        snprintf(c->diag.error_detail, sizeof(c->diag.error_detail), "HELLO send failed");
+        c->diag.last_os_errno = errno;
+        pthread_mutex_unlock(&c->stats_mu);
         return rc;
     }
 
+    uint8_t raw_welcome_hdr[K93_BEAM_HEADER_SIZE];
+    memset(raw_welcome_hdr, 0, sizeof(raw_welcome_hdr));
     uint8_t welcome_payload[K93_BEAM_WELCOME_PAYLOAD_SIZE];
     K93BeamHeader rx_hdr;
     size_t rx_len = 0u;
-    rc = k93_beam_stream_read_packet(c->stream,
-                                     &rx_hdr,
-                                     welcome_payload,
-                                     sizeof(welcome_payload),
-                                     &rx_len);
+    rc = k93_beam_stream_read_exact(c->stream, raw_welcome_hdr, K93_BEAM_HEADER_SIZE);
     if (rc != K93_BEAM_OK) {
+        /* Detect plaintext client -> TLS server mismatch (TLS fatal Alert precedes EOF) */
+        if (!k93_stream_is_tls(c->stream) &&
+            k93_beam_bytes_look_like_tls_record(raw_welcome_hdr, sizeof(raw_welcome_hdr))) {
+            pthread_mutex_lock(&c->stats_mu);
+            c->diag.server_requires_tls = true;
+            snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "handshake");
+            snprintf(c->diag.error_detail, sizeof(c->diag.error_detail),
+                     "Peer returned TLS alert/record on plaintext K93Beam handshake");
+            pthread_mutex_unlock(&c->stats_mu);
+            return K93_BEAM_ERR_SERVER_NEEDS_TLS;
+        }
+        pthread_mutex_lock(&c->stats_mu);
+        snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "handshake");
+        snprintf(c->diag.error_detail, sizeof(c->diag.error_detail),
+                 "WELCOME header read failed (%s)", k93_beam_status_str(rc));
+        c->diag.last_os_errno = errno;
+        pthread_mutex_unlock(&c->stats_mu);
+        return rc;
+    }
+    rc = k93_beam_header_decode(raw_welcome_hdr, &rx_hdr);
+    if (rc != K93_BEAM_OK) {
+        if (!k93_stream_is_tls(c->stream) &&
+            k93_beam_bytes_look_like_tls_record(raw_welcome_hdr, sizeof(raw_welcome_hdr))) {
+            pthread_mutex_lock(&c->stats_mu);
+            c->diag.server_requires_tls = true;
+            snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "handshake");
+            snprintf(c->diag.error_detail, sizeof(c->diag.error_detail),
+                     "Peer returned TLS record on plaintext K93Beam handshake");
+            pthread_mutex_unlock(&c->stats_mu);
+            return K93_BEAM_ERR_SERVER_NEEDS_TLS;
+        }
+        pthread_mutex_lock(&c->stats_mu);
+        snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "handshake");
+        snprintf(c->diag.error_detail, sizeof(c->diag.error_detail),
+                 "WELCOME header decode failed (%s)", k93_beam_status_str(rc));
+        pthread_mutex_unlock(&c->stats_mu);
         return rc;
     }
     if (rx_hdr.msg_type != K93_BEAM_MSG_WELCOME ||
-        rx_len != K93_BEAM_WELCOME_PAYLOAD_SIZE ||
+        rx_hdr.payload_len != K93_BEAM_WELCOME_PAYLOAD_SIZE ||
         (rx_hdr.flags & K93_BEAM_HDR_FLAG_FRAGMENTED) != 0u) {
+        pthread_mutex_lock(&c->stats_mu);
+        snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "handshake");
+        snprintf(c->diag.error_detail, sizeof(c->diag.error_detail),
+                 "Unexpected packet type 0x%02x during handshake", (unsigned)rx_hdr.msg_type);
+        pthread_mutex_unlock(&c->stats_mu);
         return K93_BEAM_ERR_BOUNDS;
     }
+    rc = k93_beam_stream_read_exact(c->stream, welcome_payload, K93_BEAM_WELCOME_PAYLOAD_SIZE);
+    uint64_t welcome_recv_us = k93_beam_now_us();
+    if (rc != K93_BEAM_OK) {
+        pthread_mutex_lock(&c->stats_mu);
+        snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "handshake");
+        snprintf(c->diag.error_detail, sizeof(c->diag.error_detail),
+                 "WELCOME payload read failed (%s)", k93_beam_status_str(rc));
+        pthread_mutex_unlock(&c->stats_mu);
+        return rc;
+    }
+    rx_len = K93_BEAM_WELCOME_PAYLOAD_SIZE;
+
+    uint32_t hs_ms = (welcome_recv_us > hello_sent_us)
+                         ? (uint32_t)((welcome_recv_us - hello_sent_us) / 1000u)
+                         : 0u;
 
     K93BeamWelcome welcome;
     rc = k93_beam_welcome_decode(welcome_payload, rx_len, &welcome);
     if (rc != K93_BEAM_OK) {
+        pthread_mutex_lock(&c->stats_mu);
+        c->diag.handshake_ms = hs_ms;
+        snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "handshake");
+        snprintf(c->diag.error_detail, sizeof(c->diag.error_detail), "WELCOME decode failed");
+        pthread_mutex_unlock(&c->stats_mu);
         return rc;
     }
     if (welcome.status == K93_BEAM_WELCOME_AUTH_FAILED) {
+        pthread_mutex_lock(&c->stats_mu);
+        c->diag.handshake_ms = hs_ms;
+        c->diag.welcome_status = welcome.status;
+        snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "auth");
+        snprintf(c->diag.error_detail, sizeof(c->diag.error_detail), "Server returned WELCOME_AUTH_FAILED");
+        pthread_mutex_unlock(&c->stats_mu);
         return K93_BEAM_ERR_AUTH;
     }
     if (welcome.status != K93_BEAM_WELCOME_OK) {
+        pthread_mutex_lock(&c->stats_mu);
+        c->diag.handshake_ms = hs_ms;
+        c->diag.welcome_status = welcome.status;
+        snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "auth");
+        snprintf(c->diag.error_detail, sizeof(c->diag.error_detail),
+                 "Server rejected session (welcome_status=%u)", (unsigned)welcome.status);
+        pthread_mutex_unlock(&c->stats_mu);
         return K93_BEAM_ERR_REJECTED;
     }
 
@@ -1790,6 +1921,12 @@ static int k93_beam_client_handshake_locked(K93BeamClient *c) {
                                  c->auth_token,
                                  c->auth_token_len);
     if (rc != K93_BEAM_OK) {
+        pthread_mutex_lock(&c->stats_mu);
+        c->diag.handshake_ms = hs_ms;
+        c->diag.welcome_status = welcome.status;
+        snprintf(c->diag.error_stage, sizeof(c->diag.error_stage), "auth");
+        snprintf(c->diag.error_detail, sizeof(c->diag.error_detail), "WELCOME mutual HMAC verification failed");
+        pthread_mutex_unlock(&c->stats_mu);
         return K93_BEAM_ERR_AUTH;
     }
 
@@ -1798,6 +1935,9 @@ static int k93_beam_client_handshake_locked(K93BeamClient *c) {
     /* Disable UDP listener if server declined UDP video or TLS is active */
     if (((welcome.cap_flags & K93_BEAM_CAP_UDP_VIDEO) == 0u || k93_stream_is_tls(c->stream)) &&
         c->udp_fd >= 0) {
+        pthread_mutex_lock(&c->stats_mu);
+        c->active_udp_fd = -1;
+        pthread_mutex_unlock(&c->stats_mu);
         close(c->udp_fd);
         c->udp_fd = -1;
         c->local_udp_port = 0u;
@@ -1810,6 +1950,11 @@ static int k93_beam_client_handshake_locked(K93BeamClient *c) {
     pthread_mutex_lock(&c->stats_mu);
     c->welcome   = welcome;
     c->connected = true;
+    c->has_pong_rtt = false;
+    c->diag.handshake_ms = hs_ms;
+    c->diag.welcome_status = welcome.status;
+    c->diag.server_features = welcome.server_features;
+    c->diag.tls_active = k93_stream_is_tls(c->stream);
     memset(&c->stats, 0, sizeof(c->stats));
     c->stats.is_encrypted = k93_stream_is_tls(c->stream);
     c->stats.udp_active   = (c->udp_fd >= 0);
@@ -1817,9 +1962,14 @@ static int k93_beam_client_handshake_locked(K93BeamClient *c) {
     c->stats.packets_rx   = 1u;
     c->stats.bytes_tx     = K93_BEAM_HEADER_SIZE + sizeof(hello_payload);
     c->stats.bytes_rx     = K93_BEAM_HEADER_SIZE + sizeof(welcome_payload);
-    c->rate_window_start_us = k93_beam_now_us();
-    c->rate_window_bytes    = 0u;
-    c->rate_window_frames   = 0u;
+    /* Do NOT seed smoothed_rtt_us with HELLO->WELCOME duration because the host
+     * initializes VideoToolbox/FFmpeg between HELLO and WELCOME (~150-250 ms).
+     * True wire RTT is populated immediately by the first PING/PONG exchange. */
+    c->stats.last_rtt_us     = 0u;
+    c->stats.smoothed_rtt_us = 0u;
+    c->rate_window_start_us  = k93_beam_now_us();
+    c->rate_window_bytes     = 0u;
+    c->rate_window_frames    = 0u;
     pthread_mutex_unlock(&c->stats_mu);
 
     return K93_BEAM_OK;
@@ -1834,6 +1984,17 @@ int k93_beam_client_connect_stream(K93BeamClient *client, K93TLSStream *stream) 
     client->stream = stream;
     client->tx_seq = 0u;
 
+    int tcp_fd = k93_stream_get_fd(stream);
+    pthread_mutex_lock(&client->stats_mu);
+    bool was_interrupted = client->interrupted;
+    client->active_tcp_fd = was_interrupted ? -1 : tcp_fd;
+    pthread_mutex_unlock(&client->stats_mu);
+    if (was_interrupted) {
+        k93_beam_client_cleanup_locked(client);
+        pthread_mutex_unlock(&client->io_mu);
+        return K93_BEAM_ERR_CLOSED;
+    }
+
     int rc = k93_beam_client_handshake_locked(client);
     if (rc != K93_BEAM_OK) {
         k93_beam_client_cleanup_locked(client);
@@ -1842,32 +2003,189 @@ int k93_beam_client_connect_stream(K93BeamClient *client, K93TLSStream *stream) 
     return rc;
 }
 
+static void k93_beam_stream_telemetry_cb(const K93StreamTelemetryEvent *ev, void *ctx) {
+    K93BeamConnectDiagnostics *d = (K93BeamConnectDiagnostics *)ctx;
+    if (!ev || !d) {
+        return;
+    }
+    if (ev->dns_ms > 0u) d->dns_ms = ev->dns_ms;
+    if (ev->tcp_ms > 0u) d->tcp_ms = ev->tcp_ms;
+    if (ev->tls_ms > 0u) d->tls_ms = ev->tls_ms;
+    if (ev->os_errno != 0) d->last_os_errno = ev->os_errno;
+    if (ev->mbedtls_err != 0) d->last_mbedtls_err = ev->mbedtls_err;
+    if (ev->status != K93_STREAM_OK) {
+        d->last_stream_status = ev->status;
+        if (ev->error_detail[0] != '\0') {
+            snprintf(d->error_detail, sizeof(d->error_detail), "%s", ev->error_detail);
+        }
+    }
+    if (ev->tls_version[0] != '\0') {
+        snprintf(d->tls_version, sizeof(d->tls_version), "%s", ev->tls_version);
+    }
+    if (ev->tls_cipher[0] != '\0') {
+        snprintf(d->tls_cipher, sizeof(d->tls_cipher), "%s", ev->tls_cipher);
+    }
+}
+
 int k93_beam_client_connect(K93BeamClient *client, const char *host, uint16_t port) {
     if (!client || !host || host[0] == '\0' || port == 0u) {
         return K93_BEAM_ERR_INVALID_ARG;
     }
 
-    K93TLSStreamConfig scfg;
-    k93_tls_config_init(&scfg, client->cfg.use_tls);
-    scfg.allow_self_signed = client->cfg.allow_self_signed;
-    scfg.timeout_ms        = client->cfg.timeout_ms;
-    scfg.sni_hostname      = (client->sni_hostname[0] != '\0') ? client->sni_hostname : host;
-    scfg.fingerprint_cb    = client->cfg.fingerprint_cb;
-    scfg.fingerprint_ctx   = client->cfg.fingerprint_ctx;
+    K93BeamConnectDiagnostics diag;
+    memset(&diag, 0, sizeof(diag));
 
+    pthread_mutex_lock(&client->stats_mu);
+    memset(&client->diag, 0, sizeof(client->diag));
+    if (client->interrupted) {
+        pthread_mutex_unlock(&client->stats_mu);
+        return K93_BEAM_ERR_CLOSED;
+    }
+    pthread_mutex_unlock(&client->stats_mu);
+
+    if (client->cfg.use_tls && !k93_tls_is_available()) {
+        snprintf(diag.error_stage, sizeof(diag.error_stage), "tls");
+        snprintf(diag.error_detail, sizeof(diag.error_detail), "Mbed TLS unavailable");
+        pthread_mutex_lock(&client->stats_mu);
+        client->diag = diag;
+        pthread_mutex_unlock(&client->stats_mu);
+        return K93_BEAM_ERR_TLS;
+    }
+
+    /* Step 1: Plain TCP connect first for exact DNS/TCP telemetry & interruptible TLS upgrade */
+    K93TLSStreamConfig tcp_cfg;
+    k93_tls_config_init(&tcp_cfg, false);
+    tcp_cfg.timeout_ms    = client->cfg.timeout_ms;
+    tcp_cfg.telemetry_cb  = k93_beam_stream_telemetry_cb;
+    tcp_cfg.telemetry_ctx = &diag;
+
+    errno = 0;
     K93TLSStream *stream = NULL;
-    int s_rc = k93_stream_connect(host, port, &scfg, &stream);
+    int s_rc = k93_stream_connect(host, port, &tcp_cfg, &stream);
+    int saved_errno = errno;
     if (s_rc != K93_STREAM_OK || !stream) {
+        diag.last_stream_status = s_rc;
+        if (diag.last_os_errno == 0 && saved_errno != 0) {
+            diag.last_os_errno = saved_errno;
+        }
+        snprintf(diag.error_stage, sizeof(diag.error_stage),
+                 (s_rc == K93_STREAM_ERR_RESOLVE) ? "dns" : "tcp");
+        if (diag.error_detail[0] == '\0') {
+            snprintf(diag.error_detail, sizeof(diag.error_detail),
+                     (s_rc == K93_STREAM_ERR_TIMEOUT) ? "TCP connect timeout" :
+                     (s_rc == K93_STREAM_ERR_RESOLVE) ? "DNS resolution failed" :
+                     "TCP connect failed");
+        }
+        pthread_mutex_lock(&client->stats_mu);
+        client->diag = diag;
+        pthread_mutex_unlock(&client->stats_mu);
         if (s_rc == K93_STREAM_ERR_TIMEOUT) {
             return K93_BEAM_ERR_TIMEOUT;
-        }
-        if (s_rc == K93_STREAM_ERR_TLS_VERIFY || s_rc == K93_STREAM_ERR_TLS_PIN) {
-            return K93_BEAM_ERR_AUTH;
         }
         return K93_BEAM_ERR_IO;
     }
 
+    k93_beam_enable_tcp_nodelay(stream);
+
+    K93StreamMetrics sm;
+    if (k93_stream_get_metrics(stream, &sm)) {
+        diag.dns_ms = sm.dns_ms;
+        diag.tcp_ms = sm.tcp_ms;
+    }
+
+    /* Register active TCP fd immediately so k93_beam_client_interrupt() unblocks TLS upgrade too */
+    int tcp_fd = k93_stream_get_fd(stream);
+    pthread_mutex_lock(&client->stats_mu);
+    bool was_interrupted = client->interrupted;
+    client->active_tcp_fd = was_interrupted ? -1 : tcp_fd;
+    pthread_mutex_unlock(&client->stats_mu);
+    if (was_interrupted) {
+        k93_stream_close(stream);
+        return K93_BEAM_ERR_CLOSED;
+    }
+
+    /* Step 2: Optional TLS upgrade via k93_stream_upgrade_tls (preserves inspectable error state) */
+    if (client->cfg.use_tls) {
+        K93TLSStreamConfig tls_cfg;
+        k93_tls_config_init(&tls_cfg, true);
+        tls_cfg.allow_self_signed = client->cfg.allow_self_signed;
+        tls_cfg.timeout_ms        = client->cfg.timeout_ms;
+        tls_cfg.sni_hostname      = (client->sni_hostname[0] != '\0') ? client->sni_hostname : host;
+        tls_cfg.fingerprint_cb    = client->cfg.fingerprint_cb;
+        tls_cfg.fingerprint_ctx   = client->cfg.fingerprint_ctx;
+        tls_cfg.telemetry_cb      = k93_beam_stream_telemetry_cb;
+        tls_cfg.telemetry_ctx     = &diag;
+
+        int u_rc = k93_stream_upgrade_tls(stream, tls_cfg.sni_hostname, &tls_cfg);
+        if (k93_stream_get_metrics(stream, &sm)) {
+            diag.tls_ms = sm.tls_ms;
+            if (sm.mbedtls_err != 0) diag.last_mbedtls_err = sm.mbedtls_err;
+            if (sm.os_errno != 0) diag.last_os_errno = sm.os_errno;
+            if (sm.tls_version[0] != '\0') {
+                snprintf(diag.tls_version, sizeof(diag.tls_version), "%s", sm.tls_version);
+            }
+            if (sm.tls_cipher[0] != '\0') {
+                snprintf(diag.tls_cipher, sizeof(diag.tls_cipher), "%s", sm.tls_cipher);
+            }
+        }
+        int mbed_err = k93_stream_last_mbedtls_error(stream);
+        if (mbed_err != 0) diag.last_mbedtls_err = mbed_err;
+        int st_errno = k93_stream_last_errno(stream);
+        if (st_errno != 0) diag.last_os_errno = st_errno;
+        const char *lerr = k93_stream_last_error(stream);
+        if (lerr && lerr[0] != '\0') {
+            snprintf(diag.error_detail, sizeof(diag.error_detail), "%s", lerr);
+        }
+
+        if (u_rc != K93_STREAM_OK) {
+            diag.last_stream_status = u_rc;
+            snprintf(diag.error_stage, sizeof(diag.error_stage), "tls");
+            bool is_mismatch = (u_rc == K93_STREAM_ERR_TLS_MISMATCH) ||
+                               k93_tls_error_is_plaintext_mismatch(diag.last_mbedtls_err);
+            diag.tls_mismatch = is_mismatch;
+
+            pthread_mutex_lock(&client->stats_mu);
+            client->active_tcp_fd = -1;
+            client->diag = diag;
+            pthread_mutex_unlock(&client->stats_mu);
+
+            k93_stream_close(stream);
+            if (is_mismatch) {
+                return K93_BEAM_ERR_TLS_MISMATCH;
+            }
+            if (u_rc == K93_STREAM_ERR_TIMEOUT) {
+                return K93_BEAM_ERR_TIMEOUT;
+            }
+            return K93_BEAM_ERR_TLS;
+        }
+        diag.tls_active = true;
+    }
+
+    pthread_mutex_lock(&client->stats_mu);
+    client->diag = diag;
+    pthread_mutex_unlock(&client->stats_mu);
+
     return k93_beam_client_connect_stream(client, stream);
+}
+
+void k93_beam_client_interrupt(K93BeamClient *client) {
+    if (!client) {
+        return;
+    }
+    int tcp_fd = -1;
+    int udp_fd = -1;
+    pthread_mutex_lock(&client->stats_mu);
+    client->interrupted = true;
+    tcp_fd = client->active_tcp_fd;
+    udp_fd = client->active_udp_fd;
+    pthread_mutex_unlock(&client->stats_mu);
+
+    if (tcp_fd >= 0) {
+        (void)shutdown(tcp_fd, SHUT_RDWR);
+    }
+    if (udp_fd >= 0) {
+        (void)shutdown(udp_fd, SHUT_RDWR);
+    }
 }
 
 void k93_beam_client_disconnect(K93BeamClient *client, uint32_t reason) {
@@ -1935,6 +2253,26 @@ void k93_beam_client_get_stats(const K93BeamClient *client, K93BeamStats *out_st
     pthread_mutex_lock(&mut->stats_mu);
     *out_stats = client->stats;
     pthread_mutex_unlock(&mut->stats_mu);
+}
+
+void k93_beam_client_get_diagnostics(const K93BeamClient *client,
+                                     K93BeamConnectDiagnostics *out_diag) {
+    if (!client || !out_diag) {
+        return;
+    }
+    K93BeamClient *mut = (K93BeamClient *)client;
+    pthread_mutex_lock(&mut->stats_mu);
+    *out_diag = client->diag;
+    pthread_mutex_unlock(&mut->stats_mu);
+}
+
+void k93_beam_client_trim_buffers(K93BeamClient *client) {
+    if (!client) {
+        return;
+    }
+    pthread_mutex_lock(&client->io_mu);
+    k93_beam_trim_oversized_buffers_locked(client, true);
+    pthread_mutex_unlock(&client->io_mu);
 }
 
 static void k93_beam_update_rate_stats(K93BeamClient *c, size_t wire_bytes, bool count_frame) {
@@ -2115,13 +2453,17 @@ static int k93_beam_decode_complete_locked(K93BeamClient *c,
                 return rc;
             }
             uint64_t rtt = k93_beam_rtt_us(out_pkt->body.ping_pong.client_ts_us, now);
+            if (rtt == 0u) {
+                rtt = 1u; /* Keep sub-microsecond loopback RTT distinguishable from unmeasured 0 */
+            }
             k93_beam_update_rate_stats(c, wire_bytes, false);
             pthread_mutex_lock(&c->stats_mu);
             c->stats.last_rtt_us = rtt;
-            if (c->stats.smoothed_rtt_us == 0u) {
+            if (!c->has_pong_rtt || c->stats.smoothed_rtt_us == 0u) {
                 c->stats.smoothed_rtt_us = rtt;
+                c->has_pong_rtt = true;
             } else {
-                c->stats.smoothed_rtt_us = (c->stats.smoothed_rtt_us * 7u + rtt) / 8u;
+                c->stats.smoothed_rtt_us = (c->stats.smoothed_rtt_us * 3u + rtt) / 4u;
             }
             pthread_mutex_unlock(&c->stats_mu);
             return 1;
@@ -2156,11 +2498,21 @@ int k93_beam_client_poll(K93BeamClient *client,
     int udp_fd = -1;
     bool tls_pending = false;
 
+    pthread_mutex_lock(&client->stats_mu);
+    bool was_interrupted = client->interrupted;
+    pthread_mutex_unlock(&client->stats_mu);
+    if (was_interrupted) {
+        return K93_BEAM_ERR_CLOSED;
+    }
+
     pthread_mutex_lock(&client->io_mu);
     if (!client->connected || !client->stream) {
         pthread_mutex_unlock(&client->io_mu);
         return K93_BEAM_ERR_CLOSED;
     }
+    /* Prior packet view pointers are invalidated on the next poll; reclaim any >512 KiB
+     * transient tile/rx buffers immediately so RSS never stays inflated on 512 MB iPad 2. */
+    k93_beam_trim_oversized_buffers_locked(client, false);
     tcp_fd      = k93_stream_get_fd(client->stream);
     udp_fd      = client->udp_fd;
     tls_pending = k93_stream_has_pending(client->stream);

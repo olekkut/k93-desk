@@ -1,6 +1,6 @@
 /*
  * K93BeamProto.h
- * K93Desk v1.0.0 - K93BM1 Ultra-Lean Wireless Monitor Binary Wire Protocol
+ * K93Desk v1.3.0 - K93BM1 Ultra-Lean Wireless Monitor Binary Wire Protocol
  *
  * Pure C99 protocol codec, UDP fragmenter/reassembler, Zlib still-4:4:4 tile
  * codec (via miniz), constant-time HMAC-SHA256 authentication (via K93Crypto),
@@ -65,6 +65,8 @@ extern "C" {
 #define K93_BEAM_MAX_PAYLOAD_SIZE       (4u * 1024u * 1024u)
 #define K93_BEAM_MAX_VIDEO_PAYLOAD_SIZE (2u * 1024u * 1024u)
 #define K93_BEAM_MAX_TILE_RAW_BYTES     (4u * 1024u * 1024u)
+#define K93_BEAM_RX_BUF_KEEP_MAX        (512u * 1024u)
+#define K93_BEAM_TILE_BUF_KEEP_MAX      (512u * 1024u)
 #define K93_BEAM_MAX_AUDIO_PAYLOAD_SIZE (64u * 1024u)
 #define K93_BEAM_MAX_REASM_BYTES        (512u * 1024u)
 #define K93_BEAM_DEFAULT_UDP_MTU        1380u
@@ -89,7 +91,10 @@ typedef enum K93BeamStatus {
     K93_BEAM_ERR_CLOSED          = -12,
     K93_BEAM_ERR_REJECTED        = -13,
     K93_BEAM_ERR_INCOMPLETE      = -14,
-    K93_BEAM_ERR_FRAGMENT        = -15
+    K93_BEAM_ERR_FRAGMENT         = -15,
+    K93_BEAM_ERR_TLS              = -16,
+    K93_BEAM_ERR_TLS_MISMATCH     = -17,
+    K93_BEAM_ERR_SERVER_NEEDS_TLS = -18
 } K93BeamStatus;
 
 /* ---- Message Types ---- */
@@ -403,12 +408,32 @@ typedef struct K93BeamPacketView {
     bool needs_keyframe; /* Set true if UDP gap or sequence discontinuity detected */
 } K93BeamPacketView;
 
+typedef struct K93BeamConnectDiagnostics {
+    uint32_t dns_ms;
+    uint32_t tcp_ms;
+    uint32_t tls_ms;
+    uint32_t handshake_ms;
+    int      last_stream_status;
+    int      last_mbedtls_err;
+    int      last_os_errno;
+    uint8_t  welcome_status;
+    uint32_t server_features;
+    bool     tls_active;
+    bool     tls_mismatch;
+    bool     server_requires_tls;
+    char     tls_version[32];
+    char     tls_cipher[64];
+    char     error_stage[32];
+    char     error_detail[160];
+} K93BeamConnectDiagnostics;
+
 typedef struct K93BeamClient K93BeamClient;
 
 /* ---- Utility ---- */
 uint64_t    k93_beam_now_us(void);
 const char *k93_beam_status_str(int status);
 const char *k93_beam_msg_type_str(uint8_t msg_type);
+bool        k93_beam_bytes_look_like_tls_record(const uint8_t *buf, size_t len);
 
 /* ---- 24-Byte Header Codec ---- */
 int k93_beam_header_encode(const K93BeamHeader *hdr, uint8_t out[K93_BEAM_HEADER_SIZE]);
@@ -581,6 +606,7 @@ int            k93_beam_client_connect(K93BeamClient *client,
                                        uint16_t port);
 int            k93_beam_client_connect_stream(K93BeamClient *client,
                                               K93TLSStream *stream);
+void           k93_beam_client_interrupt(K93BeamClient *client);
 void           k93_beam_client_disconnect(K93BeamClient *client, uint32_t reason);
 void           k93_beam_client_destroy(K93BeamClient *client);
 
@@ -589,6 +615,10 @@ void           k93_beam_client_get_welcome(const K93BeamClient *client,
                                            K93BeamWelcome *out_welcome);
 void           k93_beam_client_get_stats(const K93BeamClient *client,
                                          K93BeamStats *out_stats);
+void           k93_beam_client_get_diagnostics(const K93BeamClient *client,
+                                               K93BeamConnectDiagnostics *out_diag);
+/* Must only be called on the polling thread when no K93BeamPacketView is live (or when idle). */
+void           k93_beam_client_trim_buffers(K93BeamClient *client);
 
 /*
  * Polls TCP/TLS (and UDP when negotiated) for up to `timeout_ms`.

@@ -1,6 +1,6 @@
 /*
  * K93VNCCore.c
- * K93Desk v1.1.0 - Pure C99 RFB 3.8 / 3.889 (VNC & Apple ARD) Client Engine (MIT License)
+ * K93Desk v1.3.0 - Pure C99 RFB 3.8 / 3.889 (VNC & Apple ARD) Client Engine (MIT License)
  *
  * Implements:
  * - FIPS 46-3 DES + RFB bit-reversed VNCAuth challenge-response
@@ -8,7 +8,10 @@
  *   (Mbed TLS 3.6.8 mbedtls_mpi/mbedtls_aes when HAVE_MBEDTLS=1, 32-bit-safe
  *   pure-C99 Montgomery big-int + FIPS 197 AES-128-ECB fallback on host)
  * - RFB 3.3 / 3.7 / 3.8 / 3.889 handshake & security negotiation
- *   (None, VNCAuth, VeNCrypt 0.2, Apple ARD Type 30)
+ *   (None, VNCAuth, VeNCrypt 0.2, Apple ARD Type 30) with distinct missing-creds
+ *   vs rejected-creds semantics
+ * - Dual pixel format pipeline: 16-bit RGB565 Fast Motion + 32-bit RGBA8888 4:4:4
+ *   with automatic 350ms still-frame 4:4:4 refinement and zero steady-state heap churn
  * - Optional Mbed TLS 3.6.8 STARTTLS upgrade for VeNCrypt TLS/X509 subtypes
  * - Streaming bounded-memory decoders for Raw, CopyRect, RRE, Hextile, Zlib,
  *   ZRLE, Tight, DesktopSize, ExtendedDesktopSize, and UTF-8 CutText
@@ -42,24 +45,18 @@
 #include <unistd.h>
 
 #if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-#include "net/K93CABundle.h"
-#include <psa/crypto.h>
 #include <mbedtls/aes.h>
 #include <mbedtls/bignum.h>
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/entropy.h>
-#include <mbedtls/error.h>
-#include <mbedtls/ssl.h>
-#include <mbedtls/x509_crt.h>
 #endif
 
 /* =========================================================================
  * Internal Constants & Utility Helpers
  * ========================================================================= */
 
-#define K93_VNC_ZBUF_IN_CAP    4096u
-#define K93_VNC_ZBUF_OUT_CAP   8192u
-#define K93_VNC_TIGHT_STREAMS  4u
+#define K93_VNC_ZBUF_IN_CAP           4096u
+#define K93_VNC_ZBUF_OUT_CAP          8192u
+#define K93_VNC_TIGHT_STREAMS         4u
+#define K93_VNC_JPEG_SCRATCH_KEEP_CAP (1024u * 1024u)
 
 static void k93_vnc_secure_zero(void *ptr, size_t len) {
     volatile uint8_t *p = (volatile uint8_t *)ptr;
@@ -101,6 +98,11 @@ static uint32_t k93_le32(const uint8_t *p) {
 static void k93_put_be16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v >> 8);
     p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static void k93_put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)(v >> 8);
 }
 
 static void k93_put_be32(uint8_t *p, uint32_t v) {
@@ -1085,6 +1087,100 @@ void k93_vnc_convert_pixel_to_rgba(const uint8_t *px,
     out_rgba[3] = 0xFFu;
 }
 
+uint16_t k93_vnc_rgba_to_rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return (uint16_t)(((uint16_t)(r & 0xF8u) << 8) |
+                      ((uint16_t)(g & 0xFCu) << 3) |
+                      ((uint16_t)(b >> 3)));
+}
+
+static bool k93_vnc_is_native_rgb565_pf(const K93VNCPixelFormat *pf) {
+    return (pf &&
+            pf->bits_per_pixel == 16u &&
+            pf->true_colour_flag != 0u &&
+            pf->big_endian_flag == 0u &&
+            pf->red_max == 31u &&
+            pf->green_max == 63u &&
+            pf->blue_max == 31u &&
+            pf->red_shift == 11u &&
+            pf->green_shift == 5u &&
+            pf->blue_shift == 0u);
+}
+
+static bool k93_vnc_is_native_rgba8_pf(const K93VNCPixelFormat *pf) {
+    return (pf &&
+            pf->bits_per_pixel == 32u &&
+            pf->true_colour_flag != 0u &&
+            pf->big_endian_flag == 0u &&
+            pf->red_max == 255u &&
+            pf->green_max == 255u &&
+            pf->blue_max == 255u &&
+            pf->red_shift == 0u &&
+            pf->green_shift == 8u &&
+            pf->blue_shift == 16u);
+}
+
+uint16_t k93_vnc_convert_pixel_to_rgb565(const uint8_t *px,
+                                         const K93VNCPixelFormat *pf) {
+    if (!px || !pf) {
+        return 0u;
+    }
+    if (k93_vnc_is_native_rgb565_pf(pf)) {
+        return k93_le16(px);
+    }
+    uint8_t rgba[4];
+    k93_vnc_convert_pixel_to_rgba(px, pf, rgba);
+    return k93_vnc_rgba_to_rgb565(rgba[0], rgba[1], rgba[2]);
+}
+
+static void k93_vnc_convert_pixel_to_fb(const uint8_t *px,
+                                        const K93VNCPixelFormat *pf,
+                                        uint8_t fb_bpp,
+                                        uint8_t out_fb[4]) {
+    if (fb_bpp == 2u) {
+        uint16_t v = k93_vnc_convert_pixel_to_rgb565(px, pf);
+        k93_put_le16(out_fb, v);
+        out_fb[2] = 0u;
+        out_fb[3] = 0u;
+        return;
+    }
+    k93_vnc_convert_pixel_to_rgba(px, pf, out_fb);
+}
+
+static uint8_t k93_vnc_bpp_bytes(const K93VNCPixelFormat *pf);
+
+static void k93_vnc_convert_row_to_fb(const uint8_t *src_row,
+                                      uint16_t count,
+                                      const K93VNCPixelFormat *pf,
+                                      uint8_t fb_bpp,
+                                      uint8_t *dst_row) {
+    if (fb_bpp == 2u && k93_vnc_is_native_rgb565_pf(pf)) {
+        memcpy(dst_row, src_row, (size_t)count * 2u);
+        return;
+    }
+    if (fb_bpp == 4u && k93_vnc_is_native_rgba8_pf(pf)) {
+        for (uint16_t x = 0u; x < count; x++) {
+            const uint8_t *s = src_row + (size_t)x * 4u;
+            uint8_t *d = dst_row + (size_t)x * 4u;
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = 0xFFu;
+        }
+        return;
+    }
+    uint8_t wire_bpp = k93_vnc_bpp_bytes(pf);
+    if (fb_bpp == 2u) {
+        for (uint16_t x = 0u; x < count; x++) {
+            uint16_t v = k93_vnc_convert_pixel_to_rgb565(src_row + (size_t)x * wire_bpp, pf);
+            k93_put_le16(dst_row + (size_t)x * 2u, v);
+        }
+    } else {
+        for (uint16_t x = 0u; x < count; x++) {
+            k93_vnc_convert_pixel_to_rgba(src_row + (size_t)x * wire_bpp, pf, dst_row + (size_t)x * 4u);
+        }
+    }
+}
+
 int k93_vnc_decode_tight_length(const uint8_t *buf,
                                 size_t buf_len,
                                 size_t *out_val,
@@ -1163,7 +1259,7 @@ uint32_t k93_vnc_unicode_to_keysym(uint32_t codepoint) {
     if (codepoint == '\t') {
         return 0xFF09u; /* XK_Tab */
     }
-    if (codepoint == 0x08u) {
+    if (codepoint == 0x08u || codepoint == 0x7Fu) {
         return 0xFF08u; /* XK_BackSpace */
     }
     if (codepoint == 0x1Bu) {
@@ -1176,6 +1272,17 @@ uint32_t k93_vnc_unicode_to_keysym(uint32_t codepoint) {
         return 0x01000000u | codepoint;
     }
     return 0u;
+}
+
+uint32_t k93_vnc_modifier_to_keysym(uint8_t desk_mod_bit, bool macos_server) {
+    switch (desk_mod_bit) {
+        case K93_DESK_MOD_SHIFT: return 0xFFE1u; /* XK_Shift_L */
+        case K93_DESK_MOD_CTRL:  return 0xFFE3u; /* XK_Control_L */
+        case K93_DESK_MOD_ALT:   return 0xFFE9u; /* XK_Alt_L (Option on macOS) */
+        case K93_DESK_MOD_SUPER: return macos_server ? 0xFFE7u : 0xFFEBu; /* XK_Meta_L (Cmd) vs XK_Super_L */
+        case K93_DESK_MOD_CAPS:  return 0xFFE5u; /* XK_Caps_Lock */
+        default:                 return 0u;
+    }
 }
 
 /* =========================================================================
@@ -1191,18 +1298,27 @@ struct K93VNCClient {
     volatile int      interrupted;
     bool              connected;
     bool              tls_active;
+    bool              is_macos_server;
     int               rfb_major;
     int               rfb_minor;
+    int               srv_rfb_major;
+    int               srv_rfb_minor;
     uint32_t          negotiated_sec;
     uint32_t          negotiated_vencrypt;
+    uint16_t          ard_generator;
+    uint16_t          ard_key_len;
+    uint8_t           srv_sec_count;
+    uint8_t           srv_sec_types[16];
 
-    /* Framebuffer (persistent RGBA8888 backing store) */
-    uint16_t          fb_width;
-    uint16_t          fb_height;
-    uint8_t          *fb_rgba;
-    size_t            fb_bytes;
-    K93VNCPixelFormat pf;
-    char              desktop_name[K93_VNC_MAX_DESKTOP_NAME];
+    /* Framebuffer (persistent RGBA8888 or RGB565 backing store) */
+    uint16_t           fb_width;
+    uint16_t           fb_height;
+    uint8_t           *fb_buf;
+    size_t             fb_bytes;
+    uint8_t            fb_bpp;      /* 2 (RGB565) or 4 (RGBA8) */
+    K93DeskPixelFormat fb_pixfmt;   /* K93_DESK_PIXFMT_RGB565 or K93_DESK_PIXFMT_RGBA8 */
+    K93VNCPixelFormat  pf;
+    char               desktop_name[K93_VNC_MAX_DESKTOP_NAME];
 
     /* ExtendedDesktopSize tracking */
     bool              supports_ext_desktop_size;
@@ -1217,12 +1333,26 @@ struct K93VNCClient {
     mz_stream         z_tight[K93_VNC_TIGHT_STREAMS];
     bool              z_tight_init[K93_VNC_TIGHT_STREAMS];
 
+    /* Reusable Tight JPEG scratch buffers (zero malloc/free per rect in steady state) */
+    uint8_t          *jpeg_buf;
+    size_t            jpeg_buf_cap;
+    uint8_t          *jpeg_rgba_buf;
+    size_t            jpeg_rgba_cap;
+
+    /* Automatic 350ms still-frame 4:4:4 refinement state */
+    bool              still_refined;
+    bool              awaiting_still_frame;
+    bool              need_fast_return;
+    uint64_t          last_activity_us;
+    uint64_t          last_frame_us;
+    uint32_t          rapid_frame_streak;
+
     /* Last pointer state for relative/wheel events */
     uint16_t          cursor_x;
     uint16_t          cursor_y;
     uint8_t           cursor_rfb_buttons;
 
-    /* Telemetry */
+    /* Real-time RTT, decode, FPS & sliding-window bitrate telemetry */
     uint64_t          frames_received;
     uint64_t          dirty_rects_received;
     uint64_t          bytes_received;
@@ -1230,18 +1360,18 @@ struct K93VNCClient {
     uint64_t          connect_start_us;
     uint64_t          last_fps_us;
     uint64_t          fps_frame_accum;
+    uint64_t          window_bytes_start;
+    uint32_t          current_bitrate_kbps;
     float             current_fps;
+    uint64_t          last_req_sent_us;
+    bool              last_req_incremental;
+    bool              awaiting_req_response;
+    bool              awaiting_non_inc_response;
+    float             rtt_ms_ema;
+    bool              has_rtt_sample;
+    float             decode_ms_ema;
+    bool              has_decode_sample;
     char              last_error[K93_DESK_STATUS_MSG_MAX];
-
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-    mbedtls_entropy_context  tls_entropy;
-    mbedtls_ctr_drbg_context tls_ctr_drbg;
-    mbedtls_ssl_context      tls_ssl;
-    mbedtls_ssl_config       tls_conf;
-    mbedtls_x509_crt         tls_ca;
-    bool                     tls_mbed_init;
-    bool                     tls_handshake_done;
-#endif
 };
 
 static bool k93_vnc_is_interrupted(K93VNCClient *c) {
@@ -1264,186 +1394,92 @@ static void k93_vnc_emit_stage(K93VNCClient *c, const char *msg) {
     }
 }
 
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-static pthread_once_t g_k93_vnc_psa_once = PTHREAD_ONCE_INIT;
-static psa_status_t g_k93_vnc_psa_status = PSA_ERROR_GENERIC_ERROR;
+static int k93_vnc_tls_fingerprint_bridge(const uint8_t fp[32],
+                                          const char fp_hex[65],
+                                          void *user_ctx) {
+    K93VNCClient *c = (K93VNCClient *)user_ctx;
+    if (!c || !fp || !fp_hex) {
+        return -1;
+    }
 
-static void k93_vnc_psa_init_once(void) {
-    g_k93_vnc_psa_status = psa_crypto_init();
-}
+    if (c->cfg.pinned_cert_sha256_hex[0] != '\0') {
+        uint8_t want_fp[32];
+        size_t want_len = 0u;
+        if (strlen(c->cfg.pinned_cert_sha256_hex) != 64u ||
+            k93_hex_decode(c->cfg.pinned_cert_sha256_hex, 64u,
+                           want_fp, sizeof(want_fp), &want_len) != 0 ||
+            want_len != 32u ||
+            k93_ct_memcmp(fp, want_fp, 32u) != 0) {
+            k93_vnc_set_err(c, "VeNCrypt TLS certificate pin mismatch");
+            return -1;
+        }
+    }
 
-static int k93_vnc_mbed_bio_send(void *ctx, const unsigned char *buf, size_t len) {
-    K93VNCClient *c = (K93VNCClient *)ctx;
-    if (!c || !c->stream) {
-        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    if (c->cfg.fingerprint_cb &&
+        c->cfg.fingerprint_cb(fp, fp_hex, c->cfg.fingerprint_ctx) != 0) {
+        k93_vnc_set_err(c, "VeNCrypt TLS certificate rejected by TOFU callback");
+        return -1;
     }
-    ssize_t n = k93_stream_write(c->stream, buf, len);
-    if (n > 0) {
-        return (int)n;
-    }
-    if (n == K93_STREAM_ERR_TIMEOUT) {
-        return MBEDTLS_ERR_SSL_TIMEOUT;
-    }
-    return MBEDTLS_ERR_SSL_CONN_EOF;
-}
-
-static int k93_vnc_mbed_bio_recv(void *ctx, unsigned char *buf, size_t len) {
-    K93VNCClient *c = (K93VNCClient *)ctx;
-    if (!c || !c->stream) {
-        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
-    }
-    ssize_t n = k93_stream_read(c->stream, buf, len);
-    if (n > 0) {
-        return (int)n;
-    }
-    if (n == 0) {
-        return 0;
-    }
-    if (n == K93_STREAM_ERR_TIMEOUT) {
-        return MBEDTLS_ERR_SSL_TIMEOUT;
-    }
-    return MBEDTLS_ERR_SSL_CONN_EOF;
-}
-
-static int k93_vnc_ca_parse_cb(const char *pem_cert, size_t pem_len, void *user_ctx) {
-    mbedtls_x509_crt *ca = (mbedtls_x509_crt *)user_ctx;
-    if (!ca || !pem_cert || pem_len == 0u) {
-        return 0;
-    }
-    (void)mbedtls_x509_crt_parse(ca, (const unsigned char *)pem_cert, pem_len + 1u);
     return 0;
 }
 
-static void k93_vnc_tls_cleanup(K93VNCClient *c) {
-    if (!c || !c->tls_mbed_init) {
-        return;
+static int k93_vnc_starttls(K93VNCClient *c, uint32_t subtype) {
+    if (!c || !c->stream) {
+        return K93_VNC_ERR_CLOSED;
     }
-    if (c->tls_handshake_done) {
-        (void)mbedtls_ssl_close_notify(&c->tls_ssl);
-    }
-    mbedtls_x509_crt_free(&c->tls_ca);
-    mbedtls_ssl_free(&c->tls_ssl);
-    mbedtls_ssl_config_free(&c->tls_conf);
-    mbedtls_ctr_drbg_free(&c->tls_ctr_drbg);
-    mbedtls_entropy_free(&c->tls_entropy);
-    c->tls_mbed_init = false;
-    c->tls_handshake_done = false;
-    c->tls_active = false;
-}
-
-static int k93_vnc_starttls_mbedtls(K93VNCClient *c, uint32_t subtype) {
-    pthread_once(&g_k93_vnc_psa_once, k93_vnc_psa_init_once);
-    if (g_k93_vnc_psa_status != PSA_SUCCESS) {
-        k93_vnc_set_err(c, "PSA crypto init failed");
-        return K93_VNC_ERR_TLS;
-    }
-
-    mbedtls_entropy_init(&c->tls_entropy);
-    mbedtls_ctr_drbg_init(&c->tls_ctr_drbg);
-    mbedtls_ssl_init(&c->tls_ssl);
-    mbedtls_ssl_config_init(&c->tls_conf);
-    mbedtls_x509_crt_init(&c->tls_ca);
-    c->tls_mbed_init = true;
-
-    const char *pers = "k93desk_vnc_starttls";
-    int mret = mbedtls_ctr_drbg_seed(&c->tls_ctr_drbg,
-                                     mbedtls_entropy_func,
-                                     &c->tls_entropy,
-                                     (const unsigned char *)pers,
-                                     strlen(pers));
-    if (mret == 0) {
-        mret = mbedtls_ssl_config_defaults(&c->tls_conf,
-                                           MBEDTLS_SSL_IS_CLIENT,
-                                           MBEDTLS_SSL_TRANSPORT_STREAM,
-                                           MBEDTLS_SSL_PRESET_DEFAULT);
-    }
-    if (mret != 0) {
-        k93_vnc_tls_cleanup(c);
-        k93_vnc_set_err(c, "VeNCrypt TLS config failed");
-        return K93_VNC_ERR_TLS;
-    }
+    c->last_error[0] = '\0';
 
     bool require_x509 = (subtype == K93_VNC_VENCRYPT_X509_NONE ||
                          subtype == K93_VNC_VENCRYPT_X509_VNC ||
                          subtype == K93_VNC_VENCRYPT_X509_PLAIN);
     bool verify_strict = require_x509 && !c->cfg.allow_self_signed;
-    mbedtls_ssl_conf_authmode(&c->tls_conf,
-                              verify_strict ? MBEDTLS_SSL_VERIFY_REQUIRED
-                                            : MBEDTLS_SSL_VERIFY_OPTIONAL);
-    mbedtls_ssl_conf_rng(&c->tls_conf, mbedtls_ctr_drbg_random, &c->tls_ctr_drbg);
-
-    (void)k93_ca_foreach_effective_cert(NULL, k93_vnc_ca_parse_cb, &c->tls_ca, NULL);
-    mbedtls_ssl_conf_ca_chain(&c->tls_conf, &c->tls_ca, NULL);
-
-    mret = mbedtls_ssl_setup(&c->tls_ssl, &c->tls_conf);
-    if (mret == 0 && c->cfg.host[0] != '\0') {
-        mret = mbedtls_ssl_set_hostname(&c->tls_ssl, c->cfg.host);
-    }
-    if (mret != 0) {
-        k93_vnc_tls_cleanup(c);
-        k93_vnc_set_err(c, "VeNCrypt TLS setup failed");
-        return K93_VNC_ERR_TLS;
-    }
-
-    mbedtls_ssl_set_bio(&c->tls_ssl, c, k93_vnc_mbed_bio_send, k93_vnc_mbed_bio_recv, NULL);
-    while ((mret = mbedtls_ssl_handshake(&c->tls_ssl)) != 0) {
-        if (mret != MBEDTLS_ERR_SSL_WANT_READ && mret != MBEDTLS_ERR_SSL_WANT_WRITE) {
-            k93_vnc_tls_cleanup(c);
-            k93_vnc_set_err(c, "VeNCrypt TLS handshake failed");
-            return K93_VNC_ERR_TLS;
-        }
-    }
-
-    if (verify_strict && mbedtls_ssl_get_verify_result(&c->tls_ssl) != 0u) {
-        k93_vnc_tls_cleanup(c);
-        k93_vnc_set_err(c, "VeNCrypt X.509 certificate verification failed");
-        return K93_VNC_ERR_TLS;
-    }
-
-    const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&c->tls_ssl);
     bool need_peer_cert = require_x509 ||
                           (c->cfg.pinned_cert_sha256_hex[0] != '\0') ||
                           (c->cfg.fingerprint_cb != NULL);
-    if (!peer || !peer->raw.p || peer->raw.len == 0u) {
-        if (need_peer_cert) {
-            k93_vnc_tls_cleanup(c);
-            k93_vnc_set_err(c, "VeNCrypt TLS peer presented no certificate");
-            return K93_VNC_ERR_TLS;
-        }
-    } else {
-        uint8_t fp[32];
-        char fp_hex[65];
-        k93_sha256(peer->raw.p, peer->raw.len, fp);
-        if (k93_hex_encode(fp, 32u, fp_hex, sizeof(fp_hex)) != 0) {
-            k93_vnc_tls_cleanup(c);
-            return K93_VNC_ERR_TLS;
-        }
-        if (c->cfg.pinned_cert_sha256_hex[0] != '\0') {
-            uint8_t want_fp[32];
-            size_t want_len = 0u;
-            if (strlen(c->cfg.pinned_cert_sha256_hex) != 64u ||
-                k93_hex_decode(c->cfg.pinned_cert_sha256_hex, 64u,
-                               want_fp, sizeof(want_fp), &want_len) != 0 ||
-                want_len != 32u ||
-                k93_ct_memcmp(fp, want_fp, 32u) != 0) {
-                k93_vnc_tls_cleanup(c);
-                k93_vnc_set_err(c, "VeNCrypt TLS certificate pin mismatch");
-                return K93_VNC_ERR_TLS;
-            }
-        }
-        if (c->cfg.fingerprint_cb &&
-            c->cfg.fingerprint_cb(fp, fp_hex, c->cfg.fingerprint_ctx) != 0) {
-            k93_vnc_tls_cleanup(c);
-            k93_vnc_set_err(c, "VeNCrypt TLS certificate rejected by TOFU callback");
-            return K93_VNC_ERR_TLS;
-        }
+
+    K93TLSStreamConfig tcfg;
+    k93_tls_config_init(&tcfg, true);
+    tcfg.allow_self_signed = !verify_strict;
+    tcfg.timeout_ms = (c->cfg.timeout_ms > 0u) ? c->cfg.timeout_ms : K93_VNC_DEFAULT_TIMEOUT_MS;
+    tcfg.sni_hostname = (c->cfg.host[0] != '\0') ? c->cfg.host : NULL;
+    if (need_peer_cert) {
+        tcfg.fingerprint_cb = k93_vnc_tls_fingerprint_bridge;
+        tcfg.fingerprint_ctx = c;
     }
 
-    c->tls_handshake_done = true;
-    c->tls_active = true;
+    int src = k93_stream_upgrade_tls(c->stream, tcfg.sni_hostname, &tcfg);
+    if (src != K93_STREAM_OK) {
+        c->tls_active = false;
+        if (src == K93_STREAM_ERR_UNSUPPORTED) {
+            k93_vnc_set_err(c, "Mbed TLS not compiled in for VeNCrypt STARTTLS");
+            return K93_VNC_ERR_UNSUPPORTED;
+        }
+        if (src == K93_STREAM_ERR_TLS_VERIFY) {
+            k93_vnc_set_err(c, "VeNCrypt X.509 certificate verification failed");
+            return K93_VNC_ERR_TLS;
+        }
+        if (src == K93_STREAM_ERR_TLS_PIN) {
+            if (c->last_error[0] == '\0') {
+                k93_vnc_set_err(c, "VeNCrypt TLS peer presented no certificate");
+            }
+            return K93_VNC_ERR_TLS;
+        }
+        if (src == K93_STREAM_ERR_TLS_MISMATCH) {
+            k93_vnc_set_err(c, "VeNCrypt STARTTLS mismatch: peer may speak plaintext RFB");
+            return K93_VNC_ERR_TLS;
+        }
+        if (src == K93_STREAM_ERR_TIMEOUT) {
+            k93_vnc_set_err(c, "VeNCrypt TLS handshake timed out");
+            return K93_VNC_ERR_TIMEOUT;
+        }
+        const char *detail = k93_stream_last_error(c->stream);
+        k93_vnc_set_err(c, (detail && detail[0] != '\0') ? detail : "VeNCrypt TLS handshake failed");
+        return K93_VNC_ERR_TLS;
+    }
+
+    c->tls_active = k93_stream_is_tls(c->stream);
     return K93_VNC_OK;
 }
-#endif
 
 static int k93_vnc_io_read_exact(K93VNCClient *c, void *buf, size_t len) {
     if (!c || !c->stream) {
@@ -1455,37 +1491,12 @@ static int k93_vnc_io_read_exact(K93VNCClient *c, void *buf, size_t len) {
         if (k93_vnc_is_interrupted(c)) {
             return K93_VNC_ERR_CLOSED;
         }
-        ssize_t n = 0;
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-        if (c->tls_active && c->tls_mbed_init) {
-            size_t want = len - got;
-            if (want > 16384u) {
-                want = 16384u;
-            }
-            int rc = mbedtls_ssl_read(&c->tls_ssl, dst + got, want);
-            if (rc > 0) {
-                n = (ssize_t)rc;
-            } else if (rc == 0 || rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
-                return K93_VNC_ERR_CLOSED;
-            } else if (rc == MBEDTLS_ERR_SSL_WANT_READ ||
-                       rc == MBEDTLS_ERR_SSL_WANT_WRITE ||
-                       rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
-                continue;
-            } else if (rc == MBEDTLS_ERR_SSL_TIMEOUT) {
-                return K93_VNC_ERR_TIMEOUT;
-            } else {
-                return K93_VNC_ERR_IO;
-            }
-        } else
-#endif
-        {
-            n = k93_stream_read(c->stream, dst + got, len - got);
-            if (n == 0) {
-                return K93_VNC_ERR_CLOSED;
-            }
-            if (n < 0) {
-                return (n == K93_STREAM_ERR_TIMEOUT) ? K93_VNC_ERR_TIMEOUT : K93_VNC_ERR_IO;
-            }
+        ssize_t n = k93_stream_read(c->stream, dst + got, len - got);
+        if (n == 0 || n == K93_STREAM_ERR_CLOSED) {
+            return K93_VNC_ERR_CLOSED;
+        }
+        if (n < 0) {
+            return (n == K93_STREAM_ERR_TIMEOUT) ? K93_VNC_ERR_TIMEOUT : K93_VNC_ERR_IO;
         }
         got += (size_t)n;
         c->bytes_received += (uint64_t)n;
@@ -1513,51 +1524,24 @@ static int k93_vnc_io_write_all(K93VNCClient *c, const void *buf, size_t len) {
     if (len == 0u) {
         return K93_VNC_OK;
     }
-    const uint8_t *src = (const uint8_t *)buf;
-    size_t sent = 0u;
-    while (sent < len) {
-        if (k93_vnc_is_interrupted(c)) {
+    if (k93_vnc_is_interrupted(c)) {
+        return K93_VNC_ERR_CLOSED;
+    }
+    int rc = k93_stream_write_all(c->stream, buf, len);
+    if (rc != K93_STREAM_OK) {
+        if (rc == K93_STREAM_ERR_TIMEOUT) {
+            return K93_VNC_ERR_TIMEOUT;
+        }
+        if (rc == K93_STREAM_ERR_CLOSED) {
             return K93_VNC_ERR_CLOSED;
         }
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-        if (c->tls_active && c->tls_mbed_init) {
-            size_t chunk = len - sent;
-            if (chunk > 16384u) {
-                chunk = 16384u;
-            }
-            int rc = mbedtls_ssl_write(&c->tls_ssl, src + sent, chunk);
-            if (rc > 0) {
-                sent += (size_t)rc;
-                c->bytes_sent += (uint64_t)rc;
-                continue;
-            }
-            if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                continue;
-            }
-            if (rc == MBEDTLS_ERR_SSL_TIMEOUT) {
-                return K93_VNC_ERR_TIMEOUT;
-            }
-            return K93_VNC_ERR_IO;
-        } else
-#endif
-        {
-            int rc = k93_stream_write_all(c->stream, src + sent, len - sent);
-            if (rc != K93_STREAM_OK) {
-                return (rc == K93_STREAM_ERR_TIMEOUT) ? K93_VNC_ERR_TIMEOUT : K93_VNC_ERR_IO;
-            }
-            c->bytes_sent += (uint64_t)(len - sent);
-            return K93_VNC_OK;
-        }
+        return K93_VNC_ERR_IO;
     }
+    c->bytes_sent += (uint64_t)len;
     return K93_VNC_OK;
 }
 
 static bool k93_vnc_has_buffered_tls_bytes(const K93VNCClient *c) {
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-    if (c && c->tls_active && c->tls_mbed_init) {
-        return mbedtls_ssl_get_bytes_avail(&c->tls_ssl) > 0u;
-    }
-#endif
     return (c && c->stream && k93_stream_has_pending(c->stream));
 }
 
@@ -1716,23 +1700,32 @@ static void k93_vnc_free_zstreams(K93VNCClient *c) {
 }
 
 /* =========================================================================
- * Framebuffer Allocation & Dirty-Rect Emission
+ * Framebuffer Allocation & Dirty-Rect Emission (Dual RGB565 / RGBA8)
  * ========================================================================= */
 
-static int k93_vnc_resize_fb(K93VNCClient *c, uint16_t width, uint16_t height) {
+static bool k93_vnc_active_is_lossless(const K93VNCClient *c) {
+    return c && (c->cfg.lossless_444 || c->still_refined);
+}
+
+static int k93_vnc_resize_fb_fmt(K93VNCClient *c,
+                                 uint16_t width,
+                                 uint16_t height,
+                                 K93DeskPixelFormat pixfmt) {
     if (!c || width == 0u || height == 0u ||
         width > K93_VNC_MAX_FB_WIDTH || height > K93_VNC_MAX_FB_HEIGHT) {
         k93_vnc_set_err(c, "Invalid VNC framebuffer dimensions");
         return K93_VNC_ERR_BOUNDS;
     }
+    uint8_t bpp = (pixfmt == K93_DESK_PIXFMT_RGB565) ? 2u : 4u;
     size_t pixels = 0u;
     size_t bytes = 0u;
     if (k93_vnc_mul_overflow_size((size_t)width, (size_t)height, &pixels) ||
-        k93_vnc_mul_overflow_size(pixels, 4u, &bytes)) {
+        k93_vnc_mul_overflow_size(pixels, (size_t)bpp, &bytes)) {
         return K93_VNC_ERR_BOUNDS;
     }
 
-    if (c->fb_rgba && c->fb_width == width && c->fb_height == height && c->fb_bytes == bytes) {
+    if (c->fb_buf && c->fb_width == width && c->fb_height == height &&
+        c->fb_pixfmt == pixfmt && c->fb_bpp == bpp && c->fb_bytes == bytes) {
         return K93_VNC_OK;
     }
 
@@ -1741,17 +1734,49 @@ static int k93_vnc_resize_fb(K93VNCClient *c, uint16_t width, uint16_t height) {
         k93_vnc_set_err(c, "Out of memory allocating VNC framebuffer");
         return K93_VNC_ERR_OOM;
     }
-    /* Set opaque alpha channel */
-    for (size_t i = 3u; i < bytes; i += 4u) {
-        new_fb[i] = 0xFFu;
+
+    if (c->fb_buf && c->fb_width == width && c->fb_height == height) {
+        /* Preserve existing visual contents across RGB565 <-> RGBA8 mode toggles (zero black flash) */
+        if (c->fb_bpp == 2u && bpp == 4u) {
+            for (size_t i = 0u; i < pixels; i++) {
+                uint16_t p565 = k93_le16(c->fb_buf + i * 2u);
+                uint8_t r5 = (uint8_t)((p565 >> 11) & 0x1Fu);
+                uint8_t g6 = (uint8_t)((p565 >> 5) & 0x3Fu);
+                uint8_t b5 = (uint8_t)(p565 & 0x1Fu);
+                new_fb[i * 4u + 0u] = (uint8_t)((r5 << 3) | (r5 >> 2));
+                new_fb[i * 4u + 1u] = (uint8_t)((g6 << 2) | (g6 >> 4));
+                new_fb[i * 4u + 2u] = (uint8_t)((b5 << 3) | (b5 >> 2));
+                new_fb[i * 4u + 3u] = 0xFFu;
+            }
+        } else if (c->fb_bpp == 4u && bpp == 2u) {
+            for (size_t i = 0u; i < pixels; i++) {
+                const uint8_t *s = c->fb_buf + i * 4u;
+                uint16_t p565 = k93_vnc_rgba_to_rgb565(s[0], s[1], s[2]);
+                k93_put_le16(new_fb + i * 2u, p565);
+            }
+        }
+    } else if (bpp == 4u) {
+        /* Set opaque alpha channel for fresh RGBA8 framebuffer */
+        for (size_t i = 3u; i < bytes; i += 4u) {
+            new_fb[i] = 0xFFu;
+        }
     }
 
-    free(c->fb_rgba);
-    c->fb_rgba = new_fb;
+    free(c->fb_buf);
+    c->fb_buf = new_fb;
     c->fb_width = width;
     c->fb_height = height;
     c->fb_bytes = bytes;
+    c->fb_bpp = bpp;
+    c->fb_pixfmt = pixfmt;
     return K93_VNC_OK;
+}
+
+static int k93_vnc_resize_fb(K93VNCClient *c, uint16_t width, uint16_t height) {
+    K93DeskPixelFormat want = k93_vnc_active_is_lossless(c)
+                                  ? K93_DESK_PIXFMT_RGBA8
+                                  : K93_DESK_PIXFMT_RGB565;
+    return k93_vnc_resize_fb_fmt(c, width, height, want);
 }
 
 static bool k93_vnc_rect_in_bounds(const K93VNCClient *c,
@@ -1759,7 +1784,7 @@ static bool k93_vnc_rect_in_bounds(const K93VNCClient *c,
                                    uint16_t ry,
                                    uint16_t rw,
                                    uint16_t rh) {
-    if (!c || !c->fb_rgba || rw == 0u || rh == 0u) {
+    if (!c || !c->fb_buf || c->fb_bpp == 0u || rw == 0u || rh == 0u) {
         return false;
     }
     if ((uint32_t)rx + (uint32_t)rw > (uint32_t)c->fb_width) {
@@ -1771,18 +1796,28 @@ static bool k93_vnc_rect_in_bounds(const K93VNCClient *c,
     return true;
 }
 
-static void k93_vnc_fill_rect_rgba(K93VNCClient *c,
-                                   uint16_t rx,
-                                   uint16_t ry,
-                                   uint16_t rw,
-                                   uint16_t rh,
-                                   const uint8_t rgba[4]) {
-    size_t fb_stride = (size_t)c->fb_width * 4u;
-    uint8_t *row0 = c->fb_rgba + (size_t)ry * fb_stride + (size_t)rx * 4u;
-    for (uint16_t x = 0u; x < rw; x++) {
-        memcpy(row0 + (size_t)x * 4u, rgba, 4u);
+static void k93_vnc_fill_rect_fb(K93VNCClient *c,
+                                 uint16_t rx,
+                                 uint16_t ry,
+                                 uint16_t rw,
+                                 uint16_t rh,
+                                 const uint8_t fb_px[4]) {
+    size_t bpp = (size_t)c->fb_bpp;
+    size_t fb_stride = (size_t)c->fb_width * bpp;
+    uint8_t *row0 = c->fb_buf + (size_t)ry * fb_stride + (size_t)rx * bpp;
+    if (bpp == 2u) {
+        uint8_t b0 = fb_px[0];
+        uint8_t b1 = fb_px[1];
+        for (uint16_t x = 0u; x < rw; x++) {
+            row0[(size_t)x * 2u + 0u] = b0;
+            row0[(size_t)x * 2u + 1u] = b1;
+        }
+    } else {
+        for (uint16_t x = 0u; x < rw; x++) {
+            memcpy(row0 + (size_t)x * 4u, fb_px, 4u);
+        }
     }
-    size_t row_bytes = (size_t)rw * 4u;
+    size_t row_bytes = (size_t)rw * bpp;
     for (uint16_t y = 1u; y < rh; y++) {
         memcpy(row0 + (size_t)y * fb_stride, row0, row_bytes);
     }
@@ -1793,15 +1828,16 @@ static void k93_vnc_emit_dirty_rect(K93VNCClient *c,
                                     uint16_t ry,
                                     uint16_t rw,
                                     uint16_t rh) {
-    if (!c || !c->fb_rgba || !k93_vnc_rect_in_bounds(c, rx, ry, rw, rh)) {
+    if (!c || !c->fb_buf || !k93_vnc_rect_in_bounds(c, rx, ry, rw, rh)) {
         return;
     }
     c->dirty_rects_received++;
     if (!c->cfg.callbacks.on_dirty_rect) {
         return;
     }
-    size_t stride = (size_t)c->fb_width * 4u;
-    const uint8_t *origin = c->fb_rgba + (size_t)ry * stride + (size_t)rx * 4u;
+    size_t bpp = (size_t)c->fb_bpp;
+    size_t stride = (size_t)c->fb_width * bpp;
+    const uint8_t *origin = c->fb_buf + (size_t)ry * stride + (size_t)rx * bpp;
 
     K93DeskDirtyRect rect;
     memset(&rect, 0, sizeof(rect));
@@ -1813,10 +1849,10 @@ static void k93_vnc_emit_dirty_rect(K93VNCClient *c,
     rect.fb_height = c->fb_height;
     rect.pixels = origin;
     rect.stride_bytes = stride;
-    rect.data_len = (size_t)(rh - 1u) * stride + (size_t)rw * 4u;
-    rect.pixel_format = K93_DESK_PIXFMT_RGBA8;
+    rect.data_len = (size_t)(rh - 1u) * stride + (size_t)rw * bpp;
+    rect.pixel_format = c->fb_pixfmt;
     rect.is_full_frame = (rx == 0u && ry == 0u && rw == c->fb_width && rh == c->fb_height);
-    rect.is_still_refinement = c->cfg.lossless_444;
+    rect.is_still_refinement = k93_vnc_active_is_lossless(c);
 
     c->cfg.callbacks.on_dirty_rect(&rect, c->cfg.callbacks.user_ctx);
 }
@@ -1838,14 +1874,76 @@ static uint8_t k93_vnc_bpp_bytes(const K93VNCPixelFormat *pf) {
  * RFB Security & Handshake
  * ========================================================================= */
 
+static void k93_vnc_format_auth_diag(const K93VNCClient *c, char *out, size_t out_cap) {
+    if (!c || !out || out_cap < 8u) {
+        if (out && out_cap > 0u) {
+            out[0] = '\0';
+        }
+        return;
+    }
+    unsigned smaj = (c->srv_rfb_major >= 0 && c->srv_rfb_major <= 999) ? (unsigned)c->srv_rfb_major : 0u;
+    unsigned smin = (c->srv_rfb_minor >= 0 && c->srv_rfb_minor <= 999) ? (unsigned)c->srv_rfb_minor : 0u;
+    unsigned cmaj = (c->rfb_major >= 0 && c->rfb_major <= 999) ? (unsigned)c->rfb_major : 0u;
+    unsigned cmin = (c->rfb_minor >= 0 && c->rfb_minor <= 999) ? (unsigned)c->rfb_minor : 0u;
+    unsigned sec = (unsigned)(c->negotiated_sec & 0xFFu);
+
+    size_t pos = 0u;
+    int n = snprintf(out, out_cap, " [rfb=%u.%u->%u.%u sec=%u", smaj, smin, cmaj, cmin, sec);
+    if (n <= 0) {
+        out[0] = '\0';
+        return;
+    }
+    pos = ((size_t)n < out_cap) ? (size_t)n : (out_cap - 1u);
+
+    if (c->negotiated_sec == K93_VNC_SEC_ARD && c->ard_key_len > 0u && pos + 2u < out_cap) {
+        char part[24];
+        int pn = snprintf(part, sizeof(part), " g=%u kl=%u",
+                          (unsigned)c->ard_generator, (unsigned)c->ard_key_len);
+        if (pn > 0 && pos + (size_t)pn + 1u < out_cap) {
+            memcpy(out + pos, part, (size_t)pn);
+            pos += (size_t)pn;
+            out[pos] = '\0';
+        }
+    }
+
+    if (c->srv_sec_count > 0u && pos + 5u < out_cap) {
+        memcpy(out + pos, " t=", 3u);
+        pos += 3u;
+        out[pos] = '\0';
+        uint8_t lim = (c->srv_sec_count <= 16u) ? c->srv_sec_count : 16u;
+        for (uint8_t i = 0u; i < lim; i++) {
+            char item[8];
+            int in = snprintf(item, sizeof(item), "%s%u",
+                              (i > 0u) ? "," : "", (unsigned)c->srv_sec_types[i]);
+            if (in <= 0 || pos + (size_t)in + 1u >= out_cap) {
+                break;
+            }
+            memcpy(out + pos, item, (size_t)in);
+            pos += (size_t)in;
+            out[pos] = '\0';
+        }
+    }
+
+    if (pos + 1u < out_cap) {
+        out[pos++] = ']';
+        out[pos] = '\0';
+    } else {
+        out[out_cap - 2u] = ']';
+        out[out_cap - 1u] = '\0';
+    }
+}
+
 static int k93_vnc_read_security_result(K93VNCClient *c, const char *auth_label) {
     const char *prefix = (auth_label && auth_label[0] != '\0') ? auth_label : "Auth failed";
+    char diag[64];
+    k93_vnc_format_auth_diag(c, diag, sizeof(diag));
+
     uint8_t buf[4];
     int rc = k93_vnc_io_read_exact(c, buf, 4u);
     if (rc != K93_VNC_OK) {
         if (rc == K93_VNC_ERR_CLOSED) {
             char msg[K93_DESK_STATUS_MSG_MAX];
-            snprintf(msg, sizeof(msg), "%.64s: connection closed by server", prefix);
+            snprintf(msg, sizeof(msg), "%.48s: connection closed by server%.63s", prefix, diag);
             k93_vnc_set_err(c, msg);
             return K93_VNC_ERR_AUTH;
         }
@@ -1877,15 +1975,19 @@ static int k93_vnc_read_security_result(K93VNCClient *c, const char *auth_label)
     }
     char full_msg[K93_DESK_STATUS_MSG_MAX];
     if (reason[0] != '\0') {
-        snprintf(full_msg, sizeof(full_msg), "%.48s: %.104s", prefix, reason);
+        snprintf(full_msg, sizeof(full_msg), "%.34s: %.56s%.63s", prefix, reason, diag);
     } else {
-        snprintf(full_msg, sizeof(full_msg), "%.64s: rejected by server", prefix);
+        snprintf(full_msg, sizeof(full_msg), "%.48s: rejected by server%.63s", prefix, diag);
     }
     k93_vnc_set_err(c, full_msg);
     return K93_VNC_ERR_AUTH;
 }
 
 static int k93_vnc_do_vncauth(K93VNCClient *c) {
+    if (c->cfg.password[0] == '\0') {
+        k93_vnc_set_err(c, "VNC server requires a password.");
+        return K93_VNC_ERR_CREDS_REQUIRED;
+    }
     k93_vnc_emit_stage(c, "Authenticating (VNCAuth DES)...");
     uint8_t challenge[16];
     uint8_t response[16];
@@ -1905,6 +2007,10 @@ static int k93_vnc_do_vncauth(K93VNCClient *c) {
 }
 
 static int k93_vnc_do_plain_auth(K93VNCClient *c) {
+    if (c->cfg.username[0] == '\0' || c->cfg.password[0] == '\0') {
+        k93_vnc_set_err(c, "VNC server requires a username and password.");
+        return K93_VNC_ERR_CREDS_REQUIRED;
+    }
     k93_vnc_emit_stage(c, "Authenticating (VeNCrypt Plain)...");
     size_t ulen = strlen(c->cfg.username);
     size_t plen = strlen(c->cfg.password);
@@ -1961,6 +2067,18 @@ static bool k93_vnc_be_sub_one(const uint8_t *src, uint8_t *dst, size_t len) {
 }
 
 static int k93_vnc_do_ard(K93VNCClient *c) {
+    if (c->cfg.username[0] == '\0' && c->cfg.password[0] == '\0') {
+        k93_vnc_set_err(c, "macOS Screen Sharing (ARD) requires a username and password.");
+        return K93_VNC_ERR_CREDS_REQUIRED;
+    }
+    if (c->cfg.username[0] == '\0') {
+        k93_vnc_set_err(c, "macOS Screen Sharing (ARD) requires a username.");
+        return K93_VNC_ERR_CREDS_REQUIRED;
+    }
+    if (c->cfg.password[0] == '\0') {
+        k93_vnc_set_err(c, "macOS Screen Sharing (ARD) requires a password.");
+        return K93_VNC_ERR_CREDS_REQUIRED;
+    }
     k93_vnc_emit_stage(c, "Authenticating (Apple ARD Type 30)...");
 
     uint8_t hdr[4];
@@ -1990,6 +2108,8 @@ static int k93_vnc_do_ard(K93VNCClient *c) {
 
     uint16_t generator = k93_be16(hdr);
     uint16_t key_len = k93_be16(hdr + 2u);
+    c->ard_generator = generator;
+    c->ard_key_len = key_len;
     if (generator < 2u) {
         k93_vnc_set_err(c, "Apple ARD handshake failed: invalid DH generator");
         rc = K93_VNC_ERR_PROTOCOL;
@@ -2226,15 +2346,10 @@ static int k93_vnc_do_vencrypt(K93VNCClient *c) {
             }
             c->tls_active = true;
         } else {
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-            rc = k93_vnc_starttls_mbedtls(c, chosen);
+            rc = k93_vnc_starttls(c, chosen);
             if (rc != K93_VNC_OK) {
                 return rc;
             }
-#else
-            k93_vnc_set_err(c, "Mbed TLS not compiled in for VeNCrypt STARTTLS");
-            return K93_VNC_ERR_UNSUPPORTED;
-#endif
         }
     }
 
@@ -2309,6 +2424,13 @@ static int k93_vnc_negotiate_security(K93VNCClient *c) {
         return rc;
     }
 
+    c->ard_generator = 0u;
+    c->ard_key_len = 0u;
+    c->srv_sec_count = (count <= 16u) ? count : 16u;
+    if (c->srv_sec_count > 0u) {
+        memcpy(c->srv_sec_types, types, (size_t)c->srv_sec_count);
+    }
+
     bool has_none = false;
     bool has_vncauth = false;
     bool has_vencrypt = false;
@@ -2378,6 +2500,26 @@ static int k93_vnc_negotiate_security(K93VNCClient *c) {
         return K93_VNC_ERR_UNSUPPORTED;
     }
 
+    if (chosen == K93_VNC_SEC_ARD) {
+        if (c->cfg.username[0] == '\0' && c->cfg.password[0] == '\0') {
+            k93_vnc_set_err(c, "macOS Screen Sharing (ARD) requires a username and password.");
+            return K93_VNC_ERR_CREDS_REQUIRED;
+        }
+        if (c->cfg.username[0] == '\0') {
+            k93_vnc_set_err(c, "macOS Screen Sharing (ARD) requires a username.");
+            return K93_VNC_ERR_CREDS_REQUIRED;
+        }
+        if (c->cfg.password[0] == '\0') {
+            k93_vnc_set_err(c, "macOS Screen Sharing (ARD) requires a password.");
+            return K93_VNC_ERR_CREDS_REQUIRED;
+        }
+    } else if (chosen == K93_VNC_SEC_VNCAUTH) {
+        if (c->cfg.password[0] == '\0') {
+            k93_vnc_set_err(c, "VNC server requires a password.");
+            return K93_VNC_ERR_CREDS_REQUIRED;
+        }
+    }
+
     rc = k93_vnc_io_write_all(c, &chosen, 1u);
     if (rc != K93_VNC_OK) {
         return rc;
@@ -2401,6 +2543,38 @@ static int k93_vnc_negotiate_security(K93VNCClient *c) {
         return k93_vnc_do_ard(c);
     }
     return K93_VNC_ERR_UNSUPPORTED;
+}
+
+static int k93_vnc_send_set_pixel_format_rgb565(K93VNCClient *c) {
+    /* Little-endian 16-bit RGB565 matching GL_RGB + GL_UNSIGNED_SHORT_5_6_5 */
+    uint8_t msg[20];
+    memset(msg, 0, sizeof(msg));
+    msg[0] = (uint8_t)K93_VNC_C2S_SET_PIXEL_FORMAT;
+    msg[4] = 16u;  /* bits-per-pixel */
+    msg[5] = 16u;  /* depth */
+    msg[6] = 0u;   /* little-endian */
+    msg[7] = 1u;   /* true-colour */
+    k93_put_be16(msg + 8u, 31u);   /* red-max   (5 bits) */
+    k93_put_be16(msg + 10u, 63u);  /* green-max (6 bits) */
+    k93_put_be16(msg + 12u, 31u);  /* blue-max  (5 bits) */
+    msg[14] = 11u; /* red-shift   (bits 15..11) */
+    msg[15] = 5u;  /* green-shift (bits 10..5)  */
+    msg[16] = 0u;  /* blue-shift  (bits 4..0)   */
+
+    int rc = k93_vnc_io_write_all(c, msg, sizeof(msg));
+    if (rc == K93_VNC_OK) {
+        c->pf.bits_per_pixel = 16u;
+        c->pf.depth = 16u;
+        c->pf.big_endian_flag = 0u;
+        c->pf.true_colour_flag = 1u;
+        c->pf.red_max = 31u;
+        c->pf.green_max = 63u;
+        c->pf.blue_max = 31u;
+        c->pf.red_shift = 11u;
+        c->pf.green_shift = 5u;
+        c->pf.blue_shift = 0u;
+    }
+    return rc;
 }
 
 static int k93_vnc_send_set_pixel_format_rgba32(K93VNCClient *c) {
@@ -2434,32 +2608,39 @@ static int k93_vnc_send_set_pixel_format_rgba32(K93VNCClient *c) {
     return rc;
 }
 
-static int k93_vnc_send_set_encodings(K93VNCClient *c) {
+static int k93_vnc_send_set_encodings_mode(K93VNCClient *c, bool want_lossless) {
     int32_t encs[14];
     size_t n = 0u;
 
-    encs[n++] = K93_VNC_ENC_COPYRECT;
-    if (c->cfg.lossless_444) {
-        /* Crisp 4:4:4 text priority: ZRLE -> Tight (no JPEG) -> Zlib -> Hextile -> RRE -> Raw */
+    if (want_lossless) {
+        /* Crisp 4:4:4 lossless priority: CopyRect -> ZRLE -> Hextile -> Zlib -> Tight(lossless) -> RRE -> Raw */
+        encs[n++] = K93_VNC_ENC_COPYRECT;
         encs[n++] = K93_VNC_ENC_ZRLE;
+        encs[n++] = K93_VNC_ENC_HEXTILE;
+        encs[n++] = K93_VNC_ENC_ZLIB;
         encs[n++] = K93_VNC_ENC_TIGHT;
+        encs[n++] = K93_VNC_ENC_RRE;
+        encs[n++] = K93_VNC_ENC_RAW;
     } else {
-        /* Interactive priority: Tight (with JPEG) -> ZRLE -> Zlib -> Hextile -> RRE -> Raw */
+        /* Fast Motion turbo priority: Tight(JPEG Q6, C1) -> ZRLE -> Hextile -> CopyRect -> Zlib -> RRE -> Raw */
         encs[n++] = K93_VNC_ENC_TIGHT;
         encs[n++] = K93_VNC_ENC_ZRLE;
+        encs[n++] = K93_VNC_ENC_HEXTILE;
+        encs[n++] = K93_VNC_ENC_COPYRECT;
+        encs[n++] = K93_VNC_ENC_ZLIB;
+        encs[n++] = K93_VNC_ENC_RRE;
+        encs[n++] = K93_VNC_ENC_RAW;
     }
-    encs[n++] = K93_VNC_ENC_ZLIB;
-    encs[n++] = K93_VNC_ENC_HEXTILE;
-    encs[n++] = K93_VNC_ENC_RRE;
-    encs[n++] = K93_VNC_ENC_RAW;
     encs[n++] = K93_VNC_ENC_EXTENDED_DESKTOP_SIZE;
     encs[n++] = K93_VNC_ENC_DESKTOP_SIZE;
 
-    uint8_t cl = (c->cfg.compress_level > 9u) ? 6u : c->cfg.compress_level;
+    uint8_t cl = want_lossless
+                     ? ((c->cfg.compress_level > 9u) ? 6u : (c->cfg.compress_level < 4u ? 6u : c->cfg.compress_level))
+                     : ((c->cfg.compress_level > 9u) ? 1u : c->cfg.compress_level);
     encs[n++] = (int32_t)(K93_VNC_ENC_COMPRESS_LEVEL_0 + (int32_t)cl);
 
-    if (!c->cfg.lossless_444) {
-        uint8_t jq = (c->cfg.jpeg_quality > 9u) ? 8u : c->cfg.jpeg_quality;
+    if (!want_lossless) {
+        uint8_t jq = (c->cfg.jpeg_quality > 9u) ? 6u : c->cfg.jpeg_quality;
         encs[n++] = (int32_t)(K93_VNC_ENC_JPEG_QUALITY_0 + (int32_t)jq);
     }
 
@@ -2471,6 +2652,20 @@ static int k93_vnc_send_set_encodings(K93VNCClient *c) {
         k93_put_be32(msg + 4u + i * 4u, (uint32_t)encs[i]);
     }
     return k93_vnc_io_write_all(c, msg, 4u + n * 4u);
+}
+
+static int k93_vnc_apply_format_and_encodings(K93VNCClient *c, bool want_lossless) {
+    K93DeskPixelFormat want_fmt = want_lossless ? K93_DESK_PIXFMT_RGBA8 : K93_DESK_PIXFMT_RGB565;
+    int rc = k93_vnc_resize_fb_fmt(c, c->fb_width, c->fb_height, want_fmt);
+    if (rc != K93_VNC_OK) {
+        return rc;
+    }
+    rc = want_lossless ? k93_vnc_send_set_pixel_format_rgba32(c)
+                       : k93_vnc_send_set_pixel_format_rgb565(c);
+    if (rc != K93_VNC_OK) {
+        return rc;
+    }
+    return k93_vnc_send_set_encodings_mode(c, want_lossless);
 }
 
 static int k93_vnc_handshake_on_stream(K93VNCClient *c) {
@@ -2492,6 +2687,8 @@ static int k93_vnc_handshake_on_stream(K93VNCClient *c) {
         snprintf(stage_buf, sizeof(stage_buf), "RFB %d.%d handshake...", maj, min);
         k93_vnc_emit_stage(c, stage_buf);
     }
+    c->srv_rfb_major = maj;
+    c->srv_rfb_minor = min;
     c->rfb_major = (maj >= 3) ? 3 : maj;
     if (maj > 3 || (maj == 3 && min >= 8)) {
         c->rfb_minor = 8;
@@ -2512,6 +2709,10 @@ static int k93_vnc_handshake_on_stream(K93VNCClient *c) {
     if (rc != K93_VNC_OK) {
         return rc;
     }
+
+    c->is_macos_server = c->cfg.is_macos_host ||
+                         (maj == 3 && min == 889) ||
+                         (c->negotiated_sec == K93_VNC_SEC_ARD);
 
     /* ClientInit */
     uint8_t shared = c->cfg.shared_desktop ? 1u : 0u;
@@ -2593,31 +2794,46 @@ static int k93_vnc_handshake_on_stream(K93VNCClient *c) {
         }
     }
 
-    rc = k93_vnc_resize_fb(c, fb_w, fb_h);
+    c->still_refined = false;
+    c->awaiting_still_frame = false;
+    c->need_fast_return = false;
+    c->rapid_frame_streak = 0u;
+
+    bool init_lossless = c->cfg.lossless_444;
+    rc = k93_vnc_resize_fb_fmt(c, fb_w, fb_h,
+                               init_lossless ? K93_DESK_PIXFMT_RGBA8 : K93_DESK_PIXFMT_RGB565);
     if (rc != K93_VNC_OK) {
         return rc;
     }
 
-    rc = k93_vnc_send_set_pixel_format_rgba32(c);
+    rc = init_lossless ? k93_vnc_send_set_pixel_format_rgba32(c)
+                       : k93_vnc_send_set_pixel_format_rgb565(c);
     if (rc != K93_VNC_OK) {
         return rc;
     }
 
-    rc = k93_vnc_send_set_encodings(c);
+    rc = k93_vnc_send_set_encodings_mode(c, init_lossless);
     if (rc != K93_VNC_OK) {
         return rc;
     }
 
     {
         char stage_buf[K93_DESK_STATUS_MSG_MAX];
-        snprintf(stage_buf, sizeof(stage_buf), "Receiving initial %ux%u framebuffer...",
-                 (unsigned int)c->fb_width, (unsigned int)c->fb_height);
+        snprintf(stage_buf, sizeof(stage_buf), "Receiving initial %ux%u %s framebuffer...",
+                 (unsigned int)c->fb_width,
+                 (unsigned int)c->fb_height,
+                 init_lossless ? "4:4:4" : "RGB565");
         k93_vnc_emit_stage(c, stage_buf);
     }
 
     c->connected = true;
     c->connect_start_us = k93_vnc_now_us();
     c->last_fps_us = c->connect_start_us;
+    c->last_activity_us = c->connect_start_us;
+    c->last_frame_us = c->connect_start_us;
+    c->window_bytes_start = c->bytes_received;
+    c->awaiting_req_response = false;
+    c->awaiting_non_inc_response = false;
     if (c->cfg.callbacks.on_desktop_resize) {
         c->cfg.callbacks.on_desktop_resize(c->fb_width, c->fb_height, c->cfg.callbacks.user_ctx);
     }
@@ -2636,23 +2852,36 @@ static int k93_vnc_decode_raw(K93VNCClient *c,
     if (!k93_vnc_rect_in_bounds(c, rx, ry, rw, rh)) {
         return K93_VNC_ERR_BOUNDS;
     }
-    uint8_t bpp = k93_vnc_bpp_bytes(&c->pf);
-    size_t row_in_bytes = (size_t)rw * (size_t)bpp;
+    uint8_t wire_bpp = k93_vnc_bpp_bytes(&c->pf);
+    uint8_t fb_bpp = c->fb_bpp;
+    size_t row_in_bytes = (size_t)rw * (size_t)wire_bpp;
+    size_t fb_stride = (size_t)c->fb_width * (size_t)fb_bpp;
+
+    /* Zero-copy fast path when server wire pixels already match native LE RGB565 */
+    if (fb_bpp == 2u && k93_vnc_is_native_rgb565_pf(&c->pf)) {
+        for (uint16_t y = 0u; y < rh; y++) {
+            uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * 2u;
+            int rc = k93_vnc_io_read_exact(c, dst, row_in_bytes);
+            if (rc != K93_VNC_OK) {
+                return rc;
+            }
+        }
+        k93_vnc_emit_dirty_rect(c, rx, ry, rw, rh);
+        return K93_VNC_OK;
+    }
+
     uint8_t row_buf[K93_VNC_MAX_FB_WIDTH * 4u];
     if (row_in_bytes > sizeof(row_buf)) {
         return K93_VNC_ERR_BOUNDS;
     }
 
-    size_t fb_stride = (size_t)c->fb_width * 4u;
     for (uint16_t y = 0u; y < rh; y++) {
         int rc = k93_vnc_io_read_exact(c, row_buf, row_in_bytes);
         if (rc != K93_VNC_OK) {
             return rc;
         }
-        uint8_t *dst = c->fb_rgba + (size_t)(ry + y) * fb_stride + (size_t)rx * 4u;
-        for (uint16_t x = 0u; x < rw; x++) {
-            k93_vnc_convert_pixel_to_rgba(row_buf + (size_t)x * bpp, &c->pf, dst + (size_t)x * 4u);
-        }
+        uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * (size_t)fb_bpp;
+        k93_vnc_convert_row_to_fb(row_buf, rw, &c->pf, fb_bpp, dst);
     }
     k93_vnc_emit_dirty_rect(c, rx, ry, rw, rh);
     return K93_VNC_OK;
@@ -2675,19 +2904,20 @@ static int k93_vnc_decode_copyrect(K93VNCClient *c,
         return K93_VNC_ERR_BOUNDS;
     }
 
-    size_t fb_stride = (size_t)c->fb_width * 4u;
-    size_t row_bytes = (size_t)rw * 4u;
+    size_t bpp = (size_t)c->fb_bpp;
+    size_t fb_stride = (size_t)c->fb_width * bpp;
+    size_t row_bytes = (size_t)rw * bpp;
     if (ry <= sy) {
         for (uint16_t y = 0u; y < rh; y++) {
-            uint8_t *dst = c->fb_rgba + (size_t)(ry + y) * fb_stride + (size_t)rx * 4u;
-            const uint8_t *src = c->fb_rgba + (size_t)(sy + y) * fb_stride + (size_t)sx * 4u;
+            uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * bpp;
+            const uint8_t *src = c->fb_buf + (size_t)(sy + y) * fb_stride + (size_t)sx * bpp;
             memmove(dst, src, row_bytes);
         }
     } else {
         for (uint16_t y = rh; y > 0u; y--) {
             uint16_t row = (uint16_t)(y - 1u);
-            uint8_t *dst = c->fb_rgba + (size_t)(ry + row) * fb_stride + (size_t)rx * 4u;
-            const uint8_t *src = c->fb_rgba + (size_t)(sy + row) * fb_stride + (size_t)sx * 4u;
+            uint8_t *dst = c->fb_buf + (size_t)(ry + row) * fb_stride + (size_t)rx * bpp;
+            const uint8_t *src = c->fb_buf + (size_t)(sy + row) * fb_stride + (size_t)sx * bpp;
             memmove(dst, src, row_bytes);
         }
     }
@@ -2715,13 +2945,13 @@ static int k93_vnc_decode_rre(K93VNCClient *c,
 
     uint8_t bpp = k93_vnc_bpp_bytes(&c->pf);
     uint8_t px_raw[4];
-    uint8_t rgba[4];
+    uint8_t fb_px[4];
     rc = k93_vnc_io_read_exact(c, px_raw, bpp);
     if (rc != K93_VNC_OK) {
         return rc;
     }
-    k93_vnc_convert_pixel_to_rgba(px_raw, &c->pf, rgba);
-    k93_vnc_fill_rect_rgba(c, rx, ry, rw, rh, rgba);
+    k93_vnc_convert_pixel_to_fb(px_raw, &c->pf, c->fb_bpp, fb_px);
+    k93_vnc_fill_rect_fb(c, rx, ry, rw, rh, fb_px);
 
     for (uint32_t i = 0u; i < num_sub; i++) {
         uint8_t sub_hdr[8];
@@ -2742,15 +2972,15 @@ static int k93_vnc_decode_rre(K93VNCClient *c,
             (uint32_t)sy + (uint32_t)sh > (uint32_t)rh) {
             return K93_VNC_ERR_BOUNDS;
         }
-        k93_vnc_convert_pixel_to_rgba(px_raw, &c->pf, rgba);
-        k93_vnc_fill_rect_rgba(c, (uint16_t)(rx + sx), (uint16_t)(ry + sy), sw, sh, rgba);
+        k93_vnc_convert_pixel_to_fb(px_raw, &c->pf, c->fb_bpp, fb_px);
+        k93_vnc_fill_rect_fb(c, (uint16_t)(rx + sx), (uint16_t)(ry + sy), sw, sh, fb_px);
     }
 
     k93_vnc_emit_dirty_rect(c, rx, ry, rw, rh);
     return K93_VNC_OK;
 }
 
-/* RFC 6143 Section 7.7.4 Hextile decoder (16x16 tiles) */
+/* RFC 6143 Section 7.7.4 Hextile decoder (16x16 tiles, dual RGB565 / RGBA8) */
 static int k93_vnc_decode_hextile(K93VNCClient *c,
                                   uint16_t rx,
                                   uint16_t ry,
@@ -2760,10 +2990,11 @@ static int k93_vnc_decode_hextile(K93VNCClient *c,
         return K93_VNC_ERR_BOUNDS;
     }
 
-    uint8_t bpp = k93_vnc_bpp_bytes(&c->pf);
-    size_t fb_stride = (size_t)c->fb_width * 4u;
-    uint8_t bg_rgba[4] = { 0u, 0u, 0u, 0xFFu };
-    uint8_t fg_rgba[4] = { 0u, 0u, 0u, 0xFFu };
+    uint8_t wire_bpp = k93_vnc_bpp_bytes(&c->pf);
+    uint8_t fb_bpp = c->fb_bpp;
+    size_t fb_stride = (size_t)c->fb_width * (size_t)fb_bpp;
+    uint8_t bg_fb[4] = { 0u, 0u, 0u, 0xFFu };
+    uint8_t fg_fb[4] = { 0u, 0u, 0u, 0xFFu };
     uint8_t tile_raw[16u * 16u * 4u];
 
     for (uint32_t ty = 0u; ty < (uint32_t)rh; ty += 16u) {
@@ -2781,7 +3012,7 @@ static int k93_vnc_decode_hextile(K93VNCClient *c,
 
             if ((subenc & 0x01u) != 0u) {
                 /* Raw tile: ignore all other subencoding bits */
-                size_t raw_bytes = (size_t)tw * (size_t)th * (size_t)bpp;
+                size_t raw_bytes = (size_t)tw * (size_t)th * (size_t)wire_bpp;
                 if (raw_bytes > sizeof(tile_raw)) {
                     return K93_VNC_ERR_BOUNDS;
                 }
@@ -2790,14 +3021,10 @@ static int k93_vnc_decode_hextile(K93VNCClient *c,
                     return rc;
                 }
                 for (uint16_t y = 0u; y < th; y++) {
-                    uint8_t *dst = c->fb_rgba + (size_t)(ry + ty + y) * fb_stride +
-                                   (size_t)(rx + tx) * 4u;
-                    const uint8_t *src_row = tile_raw + (size_t)y * (size_t)tw * (size_t)bpp;
-                    for (uint16_t x = 0u; x < tw; x++) {
-                        k93_vnc_convert_pixel_to_rgba(src_row + (size_t)x * (size_t)bpp,
-                                                      &c->pf,
-                                                      dst + (size_t)x * 4u);
-                    }
+                    uint8_t *dst = c->fb_buf + (size_t)(ry + ty + y) * fb_stride +
+                                   (size_t)(rx + tx) * (size_t)fb_bpp;
+                    const uint8_t *src_row = tile_raw + (size_t)y * (size_t)tw * (size_t)wire_bpp;
+                    k93_vnc_convert_row_to_fb(src_row, tw, &c->pf, fb_bpp, dst);
                 }
                 continue;
             }
@@ -2805,23 +3032,23 @@ static int k93_vnc_decode_hextile(K93VNCClient *c,
             if ((subenc & 0x02u) != 0u) {
                 /* BackgroundSpecified */
                 uint8_t px_raw[4] = { 0u, 0u, 0u, 0u };
-                rc = k93_vnc_io_read_exact(c, px_raw, bpp);
+                rc = k93_vnc_io_read_exact(c, px_raw, wire_bpp);
                 if (rc != K93_VNC_OK) {
                     return rc;
                 }
-                k93_vnc_convert_pixel_to_rgba(px_raw, &c->pf, bg_rgba);
+                k93_vnc_convert_pixel_to_fb(px_raw, &c->pf, fb_bpp, bg_fb);
             }
 
-            k93_vnc_fill_rect_rgba(c, (uint16_t)(rx + tx), (uint16_t)(ry + ty), tw, th, bg_rgba);
+            k93_vnc_fill_rect_fb(c, (uint16_t)(rx + tx), (uint16_t)(ry + ty), tw, th, bg_fb);
 
             if ((subenc & 0x04u) != 0u) {
                 /* ForegroundSpecified */
                 uint8_t px_raw[4] = { 0u, 0u, 0u, 0u };
-                rc = k93_vnc_io_read_exact(c, px_raw, bpp);
+                rc = k93_vnc_io_read_exact(c, px_raw, wire_bpp);
                 if (rc != K93_VNC_OK) {
                     return rc;
                 }
-                k93_vnc_convert_pixel_to_rgba(px_raw, &c->pf, fg_rgba);
+                k93_vnc_convert_pixel_to_fb(px_raw, &c->pf, fb_bpp, fg_fb);
             }
 
             if ((subenc & 0x08u) != 0u) {
@@ -2833,16 +3060,16 @@ static int k93_vnc_decode_hextile(K93VNCClient *c,
                 }
                 bool coloured = ((subenc & 0x10u) != 0u);
                 for (uint16_t s = 0u; s < (uint16_t)num_sub; s++) {
-                    uint8_t sr_rgba[4];
+                    uint8_t sr_fb[4];
                     if (coloured) {
                         uint8_t px_raw[4] = { 0u, 0u, 0u, 0u };
-                        rc = k93_vnc_io_read_exact(c, px_raw, bpp);
+                        rc = k93_vnc_io_read_exact(c, px_raw, wire_bpp);
                         if (rc != K93_VNC_OK) {
                             return rc;
                         }
-                        k93_vnc_convert_pixel_to_rgba(px_raw, &c->pf, sr_rgba);
+                        k93_vnc_convert_pixel_to_fb(px_raw, &c->pf, fb_bpp, sr_fb);
                     } else {
-                        memcpy(sr_rgba, fg_rgba, 4u);
+                        memcpy(sr_fb, fg_fb, 4u);
                     }
                     uint8_t xywh[2];
                     rc = k93_vnc_io_read_exact(c, xywh, 2u);
@@ -2858,12 +3085,12 @@ static int k93_vnc_decode_hextile(K93VNCClient *c,
                         k93_vnc_set_err(c, "Hextile subrectangle exceeds tile bounds");
                         return K93_VNC_ERR_BOUNDS;
                     }
-                    k93_vnc_fill_rect_rgba(c,
-                                           (uint16_t)(rx + tx + sx),
-                                           (uint16_t)(ry + ty + sy),
-                                           sw,
-                                           sh,
-                                           sr_rgba);
+                    k93_vnc_fill_rect_fb(c,
+                                         (uint16_t)(rx + tx + sx),
+                                         (uint16_t)(ry + ty + sy),
+                                         sw,
+                                         sh,
+                                         sr_fb);
                 }
             }
         }
@@ -2896,8 +3123,9 @@ static int k93_vnc_decode_zlib(K93VNCClient *c,
         return rc;
     }
 
-    uint8_t bpp = k93_vnc_bpp_bytes(&c->pf);
-    size_t row_in_bytes = (size_t)rw * (size_t)bpp;
+    uint8_t wire_bpp = k93_vnc_bpp_bytes(&c->pf);
+    uint8_t fb_bpp = c->fb_bpp;
+    size_t row_in_bytes = (size_t)rw * (size_t)wire_bpp;
     uint8_t row_buf[K93_VNC_MAX_FB_WIDTH * 4u];
     if (row_in_bytes > sizeof(row_buf)) {
         return K93_VNC_ERR_BOUNDS;
@@ -2906,15 +3134,21 @@ static int k93_vnc_decode_zlib(K93VNCClient *c,
     K93VNCZlibPuller zp;
     k93_vnc_zpull_init(&zp, c, &c->z_zlib, (size_t)zlen);
 
-    size_t fb_stride = (size_t)c->fb_width * 4u;
+    size_t fb_stride = (size_t)c->fb_width * (size_t)fb_bpp;
+    bool direct_565 = (fb_bpp == 2u && k93_vnc_is_native_rgb565_pf(&c->pf));
     for (uint16_t y = 0u; y < rh; y++) {
-        rc = k93_vnc_zpull_read(&zp, row_buf, row_in_bytes);
-        if (rc != K93_VNC_OK) {
-            return rc;
-        }
-        uint8_t *dst = c->fb_rgba + (size_t)(ry + y) * fb_stride + (size_t)rx * 4u;
-        for (uint16_t x = 0u; x < rw; x++) {
-            k93_vnc_convert_pixel_to_rgba(row_buf + (size_t)x * bpp, &c->pf, dst + (size_t)x * 4u);
+        uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * (size_t)fb_bpp;
+        if (direct_565) {
+            rc = k93_vnc_zpull_read(&zp, dst, row_in_bytes);
+            if (rc != K93_VNC_OK) {
+                return rc;
+            }
+        } else {
+            rc = k93_vnc_zpull_read(&zp, row_buf, row_in_bytes);
+            if (rc != K93_VNC_OK) {
+                return rc;
+            }
+            k93_vnc_convert_row_to_fb(row_buf, rw, &c->pf, fb_bpp, dst);
         }
     }
 
@@ -2956,11 +3190,12 @@ static void k93_vnc_zrle_cpixel_info(const K93VNCPixelFormat *pf,
     *out_len = k93_vnc_bpp_bytes(pf);
 }
 
-static int k93_vnc_zrle_read_cpixel(K93VNCZlibPuller *zp,
-                                    const K93VNCPixelFormat *pf,
-                                    uint8_t cpix_len,
-                                    bool shift_high,
-                                    uint8_t out_rgba[4]) {
+static int k93_vnc_zrle_read_cpixel_fb(K93VNCZlibPuller *zp,
+                                       const K93VNCPixelFormat *pf,
+                                       uint8_t cpix_len,
+                                       bool shift_high,
+                                       uint8_t fb_bpp,
+                                       uint8_t out_fb[4]) {
     uint8_t raw[4] = { 0u, 0u, 0u, 0u };
     int rc = k93_vnc_zpull_read(zp, raw, cpix_len);
     if (rc != K93_VNC_OK) {
@@ -2989,10 +3224,10 @@ static int k93_vnc_zrle_read_cpixel(K93VNCZlibPuller *zp,
                 expanded[2] = raw[2];
             }
         }
-        k93_vnc_convert_pixel_to_rgba(expanded, pf, out_rgba);
+        k93_vnc_convert_pixel_to_fb(expanded, pf, fb_bpp, out_fb);
         return K93_VNC_OK;
     }
-    k93_vnc_convert_pixel_to_rgba(raw, pf, out_rgba);
+    k93_vnc_convert_pixel_to_fb(raw, pf, fb_bpp, out_fb);
     return K93_VNC_OK;
 }
 
@@ -3043,7 +3278,9 @@ static int k93_vnc_decode_zrle(K93VNCClient *c,
     K93VNCZlibPuller zp;
     k93_vnc_zpull_init(&zp, c, &c->z_zrle, (size_t)zlen);
 
-    size_t fb_stride = (size_t)c->fb_width * 4u;
+    uint8_t fb_bpp = c->fb_bpp;
+    size_t fb_stride = (size_t)c->fb_width * (size_t)fb_bpp;
+    bool direct_raw_565 = (fb_bpp == 2u && cpix_len == 2u && k93_vnc_is_native_rgb565_pf(&c->pf));
     uint8_t palette[128][4];
 
     for (uint16_t ty = 0u; ty < rh; ty = (uint16_t)(ty + 64u)) {
@@ -3062,30 +3299,44 @@ static int k93_vnc_decode_zrle(K93VNCClient *c,
 
             if (subenc == 0u) {
                 /* Raw tile */
-                for (uint16_t y = 0u; y < th; y++) {
-                    uint8_t *dst = c->fb_rgba + (size_t)(ry + ty + y) * fb_stride +
-                                   (size_t)(rx + tx) * 4u;
-                    for (uint16_t x = 0u; x < tw; x++) {
-                        rc = k93_vnc_zrle_read_cpixel(&zp, &c->pf, cpix_len, shift_high,
-                                                      dst + (size_t)x * 4u);
+                if (direct_raw_565) {
+                    size_t row_bytes = (size_t)tw * 2u;
+                    for (uint16_t y = 0u; y < th; y++) {
+                        uint8_t *dst = c->fb_buf + (size_t)(ry + ty + y) * fb_stride +
+                                       (size_t)(rx + tx) * 2u;
+                        rc = k93_vnc_zpull_read(&zp, dst, row_bytes);
                         if (rc != K93_VNC_OK) {
                             return rc;
+                        }
+                    }
+                } else {
+                    for (uint16_t y = 0u; y < th; y++) {
+                        uint8_t *dst = c->fb_buf + (size_t)(ry + ty + y) * fb_stride +
+                                       (size_t)(rx + tx) * (size_t)fb_bpp;
+                        for (uint16_t x = 0u; x < tw; x++) {
+                            uint8_t fb_px[4];
+                            rc = k93_vnc_zrle_read_cpixel_fb(&zp, &c->pf, cpix_len, shift_high,
+                                                             fb_bpp, fb_px);
+                            if (rc != K93_VNC_OK) {
+                                return rc;
+                            }
+                            memcpy(dst + (size_t)x * (size_t)fb_bpp, fb_px, (size_t)fb_bpp);
                         }
                     }
                 }
             } else if (subenc == 1u) {
                 /* Solid tile */
-                uint8_t rgba[4];
-                rc = k93_vnc_zrle_read_cpixel(&zp, &c->pf, cpix_len, shift_high, rgba);
+                uint8_t fb_px[4];
+                rc = k93_vnc_zrle_read_cpixel_fb(&zp, &c->pf, cpix_len, shift_high, fb_bpp, fb_px);
                 if (rc != K93_VNC_OK) {
                     return rc;
                 }
-                k93_vnc_fill_rect_rgba(c, (uint16_t)(rx + tx), (uint16_t)(ry + ty), tw, th, rgba);
+                k93_vnc_fill_rect_fb(c, (uint16_t)(rx + tx), (uint16_t)(ry + ty), tw, th, fb_px);
             } else if (subenc >= 2u && subenc <= 16u) {
                 /* Packed palette tile */
                 uint8_t pal_size = subenc;
                 for (uint8_t i = 0u; i < pal_size; i++) {
-                    rc = k93_vnc_zrle_read_cpixel(&zp, &c->pf, cpix_len, shift_high, palette[i]);
+                    rc = k93_vnc_zrle_read_cpixel_fb(&zp, &c->pf, cpix_len, shift_high, fb_bpp, palette[i]);
                     if (rc != K93_VNC_OK) {
                         return rc;
                     }
@@ -3093,8 +3344,8 @@ static int k93_vnc_decode_zrle(K93VNCClient *c,
                 uint8_t bpp_idx = (pal_size == 2u) ? 1u : ((pal_size <= 4u) ? 2u : 4u);
                 uint8_t mask = (uint8_t)((1u << bpp_idx) - 1u);
                 for (uint16_t y = 0u; y < th; y++) {
-                    uint8_t *dst = c->fb_rgba + (size_t)(ry + ty + y) * fb_stride +
-                                   (size_t)(rx + tx) * 4u;
+                    uint8_t *dst = c->fb_buf + (size_t)(ry + ty + y) * fb_stride +
+                                   (size_t)(rx + tx) * (size_t)fb_bpp;
                     uint8_t cur_byte = 0u;
                     uint8_t bits_left = 0u;
                     for (uint16_t x = 0u; x < tw; x++) {
@@ -3110,15 +3361,17 @@ static int k93_vnc_decode_zrle(K93VNCClient *c,
                         if (idx >= pal_size) {
                             return K93_VNC_ERR_BOUNDS;
                         }
-                        memcpy(dst + (size_t)x * 4u, palette[idx], 4u);
+                        memcpy(dst + (size_t)x * (size_t)fb_bpp, palette[idx], (size_t)fb_bpp);
                     }
                 }
             } else if (subenc == 128u) {
-                /* Plain RLE tile */
+                /* Plain RLE tile (division-free ARMv7 inner loop) */
                 uint32_t written = 0u;
+                uint16_t px = 0u;
+                uint16_t py = 0u;
                 while (written < tile_px) {
-                    uint8_t rgba[4];
-                    rc = k93_vnc_zrle_read_cpixel(&zp, &c->pf, cpix_len, shift_high, rgba);
+                    uint8_t fb_px[4];
+                    rc = k93_vnc_zrle_read_cpixel_fb(&zp, &c->pf, cpix_len, shift_high, fb_bpp, fb_px);
                     if (rc != K93_VNC_OK) {
                         return rc;
                     }
@@ -3127,26 +3380,43 @@ static int k93_vnc_decode_zrle(K93VNCClient *c,
                     if (rc != K93_VNC_OK) {
                         return rc;
                     }
-                    for (uint32_t k = 0u; k < run; k++) {
-                        uint32_t idx = written + k;
-                        uint16_t py = (uint16_t)(idx / tw);
-                        uint16_t px = (uint16_t)(idx % tw);
-                        uint8_t *dst = c->fb_rgba + (size_t)(ry + ty + py) * fb_stride +
-                                       (size_t)(rx + tx + px) * 4u;
-                        memcpy(dst, rgba, 4u);
+                    uint32_t rem = run;
+                    while (rem > 0u) {
+                        uint16_t avail = (uint16_t)(tw - px);
+                        uint32_t take = (rem < (uint32_t)avail) ? rem : (uint32_t)avail;
+                        uint8_t *dst = c->fb_buf + (size_t)(ry + ty + py) * fb_stride +
+                                       (size_t)(rx + tx + px) * (size_t)fb_bpp;
+                        if (fb_bpp == 2u) {
+                            for (uint32_t k = 0u; k < take; k++) {
+                                dst[k * 2u + 0u] = fb_px[0];
+                                dst[k * 2u + 1u] = fb_px[1];
+                            }
+                        } else {
+                            for (uint32_t k = 0u; k < take; k++) {
+                                memcpy(dst + k * 4u, fb_px, 4u);
+                            }
+                        }
+                        px = (uint16_t)(px + (uint16_t)take);
+                        if (px >= tw) {
+                            px = 0u;
+                            py++;
+                        }
+                        rem -= take;
                     }
                     written += run;
                 }
             } else if (subenc >= 130u) {
-                /* Palette RLE tile */
+                /* Palette RLE tile (division-free ARMv7 inner loop) */
                 uint8_t pal_size = (uint8_t)(subenc - 128u);
                 for (uint8_t i = 0u; i < pal_size; i++) {
-                    rc = k93_vnc_zrle_read_cpixel(&zp, &c->pf, cpix_len, shift_high, palette[i]);
+                    rc = k93_vnc_zrle_read_cpixel_fb(&zp, &c->pf, cpix_len, shift_high, fb_bpp, palette[i]);
                     if (rc != K93_VNC_OK) {
                         return rc;
                     }
                 }
                 uint32_t written = 0u;
+                uint16_t px = 0u;
+                uint16_t py = 0u;
                 while (written < tile_px) {
                     uint8_t b = 0u;
                     rc = k93_vnc_zpull_read(&zp, &b, 1u);
@@ -3167,13 +3437,29 @@ static int k93_vnc_decode_zrle(K93VNCClient *c,
                     if (run > tile_px - written) {
                         return K93_VNC_ERR_BOUNDS;
                     }
-                    for (uint32_t k = 0u; k < run; k++) {
-                        uint32_t idx = written + k;
-                        uint16_t py = (uint16_t)(idx / tw);
-                        uint16_t px = (uint16_t)(idx % tw);
-                        uint8_t *dst = c->fb_rgba + (size_t)(ry + ty + py) * fb_stride +
-                                       (size_t)(rx + tx + px) * 4u;
-                        memcpy(dst, palette[p_idx], 4u);
+                    const uint8_t *col = palette[p_idx];
+                    uint32_t rem = run;
+                    while (rem > 0u) {
+                        uint16_t avail = (uint16_t)(tw - px);
+                        uint32_t take = (rem < (uint32_t)avail) ? rem : (uint32_t)avail;
+                        uint8_t *dst = c->fb_buf + (size_t)(ry + ty + py) * fb_stride +
+                                       (size_t)(rx + tx + px) * (size_t)fb_bpp;
+                        if (fb_bpp == 2u) {
+                            for (uint32_t k = 0u; k < take; k++) {
+                                dst[k * 2u + 0u] = col[0];
+                                dst[k * 2u + 1u] = col[1];
+                            }
+                        } else {
+                            for (uint32_t k = 0u; k < take; k++) {
+                                memcpy(dst + k * 4u, col, 4u);
+                            }
+                        }
+                        px = (uint16_t)(px + (uint16_t)take);
+                        if (px >= tw) {
+                            px = 0u;
+                            py++;
+                        }
+                        rem -= take;
                     }
                     written += run;
                 }
@@ -3199,18 +3485,26 @@ static bool k93_vnc_tight_uses_rgb24(const K93VNCPixelFormat *pf) {
             pf->green_max == 255u && pf->blue_max == 255u);
 }
 
-static void k93_vnc_tight_tpixel_to_rgba(const uint8_t *tp,
-                                         const K93VNCPixelFormat *pf,
-                                         bool rgb24,
-                                         uint8_t out_rgba[4]) {
+static void k93_vnc_tight_tpixel_to_fb(const uint8_t *tp,
+                                       const K93VNCPixelFormat *pf,
+                                       bool rgb24,
+                                       uint8_t fb_bpp,
+                                       uint8_t out_fb[4]) {
     if (rgb24) {
-        out_rgba[0] = tp[0];
-        out_rgba[1] = tp[1];
-        out_rgba[2] = tp[2];
-        out_rgba[3] = 0xFFu;
+        if (fb_bpp == 2u) {
+            uint16_t v = k93_vnc_rgba_to_rgb565(tp[0], tp[1], tp[2]);
+            k93_put_le16(out_fb, v);
+            out_fb[2] = 0u;
+            out_fb[3] = 0u;
+        } else {
+            out_fb[0] = tp[0];
+            out_fb[1] = tp[1];
+            out_fb[2] = tp[2];
+            out_fb[3] = 0xFFu;
+        }
         return;
     }
-    k93_vnc_convert_pixel_to_rgba(tp, pf, out_rgba);
+    k93_vnc_convert_pixel_to_fb(tp, pf, fb_bpp, out_fb);
 }
 
 static int k93_vnc_read_tight_compact_len(K93VNCClient *c, size_t *out_len) {
@@ -3274,24 +3568,25 @@ static int k93_vnc_decode_tight(K93VNCClient *c,
 
     bool rgb24 = k93_vnc_tight_uses_rgb24(&c->pf);
     uint8_t tpix_len = rgb24 ? 3u : k93_vnc_bpp_bytes(&c->pf);
+    uint8_t fb_bpp = c->fb_bpp;
     uint8_t mode = (uint8_t)(comp_ctl >> 4);
 
     if (mode == 0x08u) {
         /* Tight Fill (Solid) */
         uint8_t tp[4];
-        uint8_t rgba[4];
+        uint8_t fb_px[4];
         rc = k93_vnc_io_read_exact(c, tp, tpix_len);
         if (rc != K93_VNC_OK) {
             return rc;
         }
-        k93_vnc_tight_tpixel_to_rgba(tp, &c->pf, rgb24, rgba);
-        k93_vnc_fill_rect_rgba(c, rx, ry, rw, rh, rgba);
+        k93_vnc_tight_tpixel_to_fb(tp, &c->pf, rgb24, fb_bpp, fb_px);
+        k93_vnc_fill_rect_fb(c, rx, ry, rw, rh, fb_px);
         k93_vnc_emit_dirty_rect(c, rx, ry, rw, rh);
         return K93_VNC_OK;
     }
 
     if (mode == 0x09u) {
-        /* Tight JPEG */
+        /* Tight JPEG (reusable scratch buffers -> zero steady-state malloc/free) */
         size_t jlen = 0u;
         rc = k93_vnc_read_tight_compact_len(c, &jlen);
         if (rc != K93_VNC_OK) {
@@ -3300,29 +3595,111 @@ static int k93_vnc_decode_tight(K93VNCClient *c,
         if (jlen == 0u || jlen > K93_VNC_MAX_JPEG_BYTES) {
             return K93_VNC_ERR_BOUNDS;
         }
-        uint8_t *jbuf = (uint8_t *)malloc(jlen);
-        if (!jbuf) {
-            return K93_VNC_ERR_OOM;
+
+        uint8_t *jbuf = NULL;
+        bool temp_jbuf = false;
+        if (jlen <= K93_VNC_JPEG_SCRATCH_KEEP_CAP) {
+            if (jlen > c->jpeg_buf_cap) {
+                uint8_t *grown = (uint8_t *)realloc(c->jpeg_buf, jlen);
+                if (!grown) {
+                    return K93_VNC_ERR_OOM;
+                }
+                c->jpeg_buf = grown;
+                c->jpeg_buf_cap = jlen;
+            }
+            jbuf = c->jpeg_buf;
+        } else {
+            jbuf = (uint8_t *)malloc(jlen);
+            if (!jbuf) {
+                return K93_VNC_ERR_OOM;
+            }
+            temp_jbuf = true;
         }
+
         rc = k93_vnc_io_read_exact(c, jbuf, jlen);
         if (rc != K93_VNC_OK) {
-            free(jbuf);
+            if (temp_jbuf) {
+                free(jbuf);
+            }
             return rc;
         }
-        if (c->cfg.callbacks.on_decode_jpeg) {
-            size_t fb_stride = (size_t)c->fb_width * 4u;
-            uint8_t *origin = c->fb_rgba + (size_t)ry * fb_stride + (size_t)rx * 4u;
-            int jrc = c->cfg.callbacks.on_decode_jpeg(jbuf, jlen, rw, rh, origin, fb_stride,
-                                                      c->cfg.callbacks.user_ctx);
-            free(jbuf);
-            if (jrc != 0) {
-                return K93_VNC_ERR_JPEG;
+
+        if (!c->cfg.callbacks.on_decode_jpeg) {
+            if (temp_jbuf) {
+                free(jbuf);
             }
-            k93_vnc_emit_dirty_rect(c, rx, ry, rw, rh);
-            return K93_VNC_OK;
+            return K93_VNC_ERR_JPEG;
         }
-        free(jbuf);
-        return K93_VNC_ERR_JPEG;
+
+        int jrc = -1;
+        if (fb_bpp == 4u) {
+            size_t fb_stride = (size_t)c->fb_width * 4u;
+            uint8_t *origin = c->fb_buf + (size_t)ry * fb_stride + (size_t)rx * 4u;
+            jrc = c->cfg.callbacks.on_decode_jpeg(jbuf, jlen, rw, rh, origin, fb_stride,
+                                                  c->cfg.callbacks.user_ctx);
+        } else {
+            /* Decode JPEG to reusable RGBA8888 scratch then pack tightly into RGB565 fb */
+            size_t rgba_stride = (size_t)rw * 4u;
+            size_t rgba_need = 0u;
+            if (k93_vnc_mul_overflow_size(rgba_stride, (size_t)rh, &rgba_need)) {
+                if (temp_jbuf) {
+                    free(jbuf);
+                }
+                return K93_VNC_ERR_BOUNDS;
+            }
+            uint8_t *rgba_tmp = NULL;
+            bool temp_rgba = false;
+            if (rgba_need <= K93_VNC_JPEG_SCRATCH_KEEP_CAP) {
+                if (rgba_need > c->jpeg_rgba_cap) {
+                    uint8_t *grown = (uint8_t *)realloc(c->jpeg_rgba_buf, rgba_need);
+                    if (!grown) {
+                        if (temp_jbuf) {
+                            free(jbuf);
+                        }
+                        return K93_VNC_ERR_OOM;
+                    }
+                    c->jpeg_rgba_buf = grown;
+                    c->jpeg_rgba_cap = rgba_need;
+                }
+                rgba_tmp = c->jpeg_rgba_buf;
+            } else {
+                rgba_tmp = (uint8_t *)malloc(rgba_need);
+                if (!rgba_tmp) {
+                    if (temp_jbuf) {
+                        free(jbuf);
+                    }
+                    return K93_VNC_ERR_OOM;
+                }
+                temp_rgba = true;
+            }
+
+            jrc = c->cfg.callbacks.on_decode_jpeg(jbuf, jlen, rw, rh, rgba_tmp, rgba_stride,
+                                                  c->cfg.callbacks.user_ctx);
+            if (jrc == 0) {
+                size_t fb_stride = (size_t)c->fb_width * 2u;
+                for (uint16_t y = 0u; y < rh; y++) {
+                    const uint8_t *src_row = rgba_tmp + (size_t)y * rgba_stride;
+                    uint8_t *dst_row = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * 2u;
+                    for (uint16_t x = 0u; x < rw; x++) {
+                        const uint8_t *s = src_row + (size_t)x * 4u;
+                        uint16_t v565 = k93_vnc_rgba_to_rgb565(s[0], s[1], s[2]);
+                        k93_put_le16(dst_row + (size_t)x * 2u, v565);
+                    }
+                }
+            }
+            if (temp_rgba) {
+                free(rgba_tmp);
+            }
+        }
+
+        if (temp_jbuf) {
+            free(jbuf);
+        }
+        if (jrc != 0) {
+            return K93_VNC_ERR_JPEG;
+        }
+        k93_vnc_emit_dirty_rect(c, rx, ry, rw, rh);
+        return K93_VNC_OK;
     }
 
     if (mode > 0x07u) {
@@ -3363,19 +3740,21 @@ static int k93_vnc_decode_tight(K93VNCClient *c,
             if (rc != K93_VNC_OK) {
                 return rc;
             }
-            k93_vnc_tight_tpixel_to_rgba(tp, &c->pf, rgb24, palette[i]);
+            k93_vnc_tight_tpixel_to_fb(tp, &c->pf, rgb24, fb_bpp, palette[i]);
         }
         size_t row_bytes = (num_colors <= 2u) ? (((size_t)rw + 7u) / 8u) : (size_t)rw;
         if (k93_vnc_mul_overflow_size(row_bytes, (size_t)rh, &uncomp_len)) {
             return K93_VNC_ERR_BOUNDS;
         }
     } else if (filter_id == 2u) {
-        /* Gradient filter (3-channel RGB24 differential predictor) */
-        if (!rgb24) {
+        /* Gradient filter (24-bit RGB24 or 16-bit true-colour differential predictor) */
+        bool grad16 = (!rgb24 && c->pf.bits_per_pixel == 16u && c->pf.true_colour_flag != 0u &&
+                       c->pf.red_max > 0u && c->pf.green_max > 0u && c->pf.blue_max > 0u);
+        if (!rgb24 && !grad16) {
             return K93_VNC_ERR_UNSUPPORTED;
         }
         size_t npx = (size_t)rw * (size_t)rh;
-        if (k93_vnc_mul_overflow_size(npx, 3u, &uncomp_len)) {
+        if (k93_vnc_mul_overflow_size(npx, (size_t)tpix_len, &uncomp_len)) {
             return K93_VNC_ERR_BOUNDS;
         }
     } else {
@@ -3402,23 +3781,36 @@ static int k93_vnc_decode_tight(K93VNCClient *c,
         k93_vnc_zpull_init(&ts.zp, c, &c->z_tight[stream_id], zlen);
     }
 
-    size_t fb_stride = (size_t)c->fb_width * 4u;
+    size_t fb_stride = (size_t)c->fb_width * (size_t)fb_bpp;
 
     if (filter_id == 0u) {
-        uint8_t row_buf[K93_VNC_MAX_FB_WIDTH * 4u];
         size_t row_in_bytes = (size_t)rw * (size_t)tpix_len;
-        if (row_in_bytes > sizeof(row_buf)) {
-            return K93_VNC_ERR_BOUNDS;
-        }
-        for (uint16_t y = 0u; y < rh; y++) {
-            rc = k93_vnc_tight_src_read(&ts, row_buf, row_in_bytes);
-            if (rc != K93_VNC_OK) {
-                return rc;
+        bool direct_565 = (fb_bpp == 2u && !rgb24 && k93_vnc_is_native_rgb565_pf(&c->pf));
+        if (direct_565) {
+            for (uint16_t y = 0u; y < rh; y++) {
+                uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * 2u;
+                rc = k93_vnc_tight_src_read(&ts, dst, row_in_bytes);
+                if (rc != K93_VNC_OK) {
+                    return rc;
+                }
             }
-            uint8_t *dst = c->fb_rgba + (size_t)(ry + y) * fb_stride + (size_t)rx * 4u;
-            for (uint16_t x = 0u; x < rw; x++) {
-                k93_vnc_tight_tpixel_to_rgba(row_buf + (size_t)x * tpix_len,
-                                             &c->pf, rgb24, dst + (size_t)x * 4u);
+        } else {
+            uint8_t row_buf[K93_VNC_MAX_FB_WIDTH * 4u];
+            if (row_in_bytes > sizeof(row_buf)) {
+                return K93_VNC_ERR_BOUNDS;
+            }
+            for (uint16_t y = 0u; y < rh; y++) {
+                rc = k93_vnc_tight_src_read(&ts, row_buf, row_in_bytes);
+                if (rc != K93_VNC_OK) {
+                    return rc;
+                }
+                uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * (size_t)fb_bpp;
+                for (uint16_t x = 0u; x < rw; x++) {
+                    uint8_t fb_px[4];
+                    k93_vnc_tight_tpixel_to_fb(row_buf + (size_t)x * tpix_len,
+                                               &c->pf, rgb24, fb_bpp, fb_px);
+                    memcpy(dst + (size_t)x * (size_t)fb_bpp, fb_px, (size_t)fb_bpp);
+                }
             }
         }
     } else if (filter_id == 1u) {
@@ -3430,13 +3822,13 @@ static int k93_vnc_decode_tight(K93VNCClient *c,
                 if (rc != K93_VNC_OK) {
                     return rc;
                 }
-                uint8_t *dst = c->fb_rgba + (size_t)(ry + y) * fb_stride + (size_t)rx * 4u;
+                uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * (size_t)fb_bpp;
                 for (uint16_t x = 0u; x < rw; x++) {
                     uint8_t bit = (uint8_t)((row_idx[x >> 3] >> (7u - (x & 7u))) & 1u);
                     if (bit >= num_colors) {
                         return K93_VNC_ERR_BOUNDS;
                     }
-                    memcpy(dst + (size_t)x * 4u, palette[bit], 4u);
+                    memcpy(dst + (size_t)x * (size_t)fb_bpp, palette[bit], (size_t)fb_bpp);
                 }
             }
         } else {
@@ -3445,18 +3837,18 @@ static int k93_vnc_decode_tight(K93VNCClient *c,
                 if (rc != K93_VNC_OK) {
                     return rc;
                 }
-                uint8_t *dst = c->fb_rgba + (size_t)(ry + y) * fb_stride + (size_t)rx * 4u;
+                uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * (size_t)fb_bpp;
                 for (uint16_t x = 0u; x < rw; x++) {
                     uint8_t idx = row_idx[x];
                     if (idx >= num_colors) {
                         return K93_VNC_ERR_BOUNDS;
                     }
-                    memcpy(dst + (size_t)x * 4u, palette[idx], 4u);
+                    memcpy(dst + (size_t)x * (size_t)fb_bpp, palette[idx], (size_t)fb_bpp);
                 }
             }
         }
-    } else {
-        /* Gradient filter */
+    } else if (rgb24) {
+        /* Gradient filter (24-bit RGB24) */
         uint8_t prev_row[K93_VNC_MAX_FB_WIDTH * 3u];
         uint8_t cur_row[K93_VNC_MAX_FB_WIDTH * 3u];
         uint8_t diff_row[K93_VNC_MAX_FB_WIDTH * 3u];
@@ -3468,8 +3860,9 @@ static int k93_vnc_decode_tight(K93VNCClient *c,
             if (rc != K93_VNC_OK) {
                 return rc;
             }
-            uint8_t *dst = c->fb_rgba + (size_t)(ry + y) * fb_stride + (size_t)rx * 4u;
+            uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * (size_t)fb_bpp;
             for (uint16_t x = 0u; x < rw; x++) {
+                uint8_t rgb[3];
                 for (int ch = 0; ch < 3; ch++) {
                     int left = (x > 0u) ? (int)cur_row[(size_t)(x - 1u) * 3u + (size_t)ch] : 0;
                     int top = (y > 0u) ? (int)prev_row[(size_t)x * 3u + (size_t)ch] : 0;
@@ -3484,11 +3877,76 @@ static int k93_vnc_decode_tight(K93VNCClient *c,
                     }
                     uint8_t val = (uint8_t)((est + (int)diff_row[(size_t)x * 3u + (size_t)ch]) & 0xFF);
                     cur_row[(size_t)x * 3u + (size_t)ch] = val;
-                    dst[(size_t)x * 4u + (size_t)ch] = val;
+                    rgb[ch] = val;
                 }
-                dst[(size_t)x * 4u + 3u] = 0xFFu;
+                if (fb_bpp == 2u) {
+                    k93_put_le16(dst + (size_t)x * 2u, k93_vnc_rgba_to_rgb565(rgb[0], rgb[1], rgb[2]));
+                } else {
+                    dst[(size_t)x * 4u + 0u] = rgb[0];
+                    dst[(size_t)x * 4u + 1u] = rgb[1];
+                    dst[(size_t)x * 4u + 2u] = rgb[2];
+                    dst[(size_t)x * 4u + 3u] = 0xFFu;
+                }
             }
             memcpy(prev_row, cur_row, row_bytes);
+        }
+    } else {
+        /* Gradient filter (16-bit true-colour) */
+        uint16_t prev_row[K93_VNC_MAX_FB_WIDTH * 3u];
+        uint16_t cur_row[K93_VNC_MAX_FB_WIDTH * 3u];
+        uint8_t diff_row[K93_VNC_MAX_FB_WIDTH * 2u];
+        size_t row_bytes = (size_t)rw * 2u;
+        memset(prev_row, 0, (size_t)rw * 3u * sizeof(uint16_t));
+        uint16_t cmax[3] = { c->pf.red_max, c->pf.green_max, c->pf.blue_max };
+        uint8_t cshift[3] = { c->pf.red_shift, c->pf.green_shift, c->pf.blue_shift };
+        bool direct_565 = (fb_bpp == 2u && k93_vnc_is_native_rgb565_pf(&c->pf));
+
+        for (uint16_t y = 0u; y < rh; y++) {
+            rc = k93_vnc_tight_src_read(&ts, diff_row, row_bytes);
+            if (rc != K93_VNC_OK) {
+                return rc;
+            }
+            uint8_t *dst = c->fb_buf + (size_t)(ry + y) * fb_stride + (size_t)rx * (size_t)fb_bpp;
+            for (uint16_t x = 0u; x < rw; x++) {
+                uint16_t raw = c->pf.big_endian_flag
+                                   ? k93_be16(diff_row + (size_t)x * 2u)
+                                   : k93_le16(diff_row + (size_t)x * 2u);
+                uint16_t comp[3];
+                for (int ch = 0; ch < 3; ch++) {
+                    int left = (x > 0u) ? (int)cur_row[(size_t)(x - 1u) * 3u + (size_t)ch] : 0;
+                    int top = (y > 0u) ? (int)prev_row[(size_t)x * 3u + (size_t)ch] : 0;
+                    int tl = (x > 0u && y > 0u)
+                                 ? (int)prev_row[(size_t)(x - 1u) * 3u + (size_t)ch]
+                                 : 0;
+                    int est = left + top - tl;
+                    if (est < 0) {
+                        est = 0;
+                    } else if (est > (int)cmax[ch]) {
+                        est = (int)cmax[ch];
+                    }
+                    uint16_t diff = (uint16_t)((raw >> cshift[ch]) & cmax[ch]);
+                    uint16_t val = (uint16_t)(((uint32_t)est + (uint32_t)diff) & (uint32_t)cmax[ch]);
+                    cur_row[(size_t)x * 3u + (size_t)ch] = val;
+                    comp[ch] = val;
+                }
+                if (direct_565) {
+                    uint16_t packed = (uint16_t)((comp[0] << 11) | (comp[1] << 5) | comp[2]);
+                    k93_put_le16(dst + (size_t)x * 2u, packed);
+                } else {
+                    uint8_t r8 = k93_vnc_scale_channel(comp[0], cmax[0]);
+                    uint8_t g8 = k93_vnc_scale_channel(comp[1], cmax[1]);
+                    uint8_t b8 = k93_vnc_scale_channel(comp[2], cmax[2]);
+                    if (fb_bpp == 2u) {
+                        k93_put_le16(dst + (size_t)x * 2u, k93_vnc_rgba_to_rgb565(r8, g8, b8));
+                    } else {
+                        dst[(size_t)x * 4u + 0u] = r8;
+                        dst[(size_t)x * 4u + 1u] = g8;
+                        dst[(size_t)x * 4u + 2u] = b8;
+                        dst[(size_t)x * 4u + 3u] = 0xFFu;
+                    }
+                }
+            }
+            memcpy(prev_row, cur_row, (size_t)rw * 3u * sizeof(uint16_t));
         }
     }
 
@@ -3545,12 +4003,35 @@ static int k93_vnc_decode_extended_desktop_size(K93VNCClient *c,
 }
 
 static int k93_vnc_handle_fb_update(K93VNCClient *c) {
+    uint64_t arrival_us = k93_vnc_now_us();
+    if (c->awaiting_req_response && c->last_req_sent_us > 0u && arrival_us >= c->last_req_sent_us) {
+        double sample_ms = (double)(arrival_us - c->last_req_sent_us) / 1000.0;
+        if (!c->last_req_incremental || sample_ms <= 500.0) {
+            if (sample_ms < 0.05) {
+                sample_ms = 0.05;
+            } else if (sample_ms > 5000.0) {
+                sample_ms = 5000.0;
+            }
+            if (!c->has_rtt_sample) {
+                c->rtt_ms_ema = (float)sample_ms;
+                c->has_rtt_sample = true;
+            } else {
+                c->rtt_ms_ema = 0.75f * c->rtt_ms_ema + 0.25f * (float)sample_ms;
+            }
+        }
+        c->awaiting_req_response = false;
+        c->awaiting_non_inc_response = false;
+    }
+
     uint8_t hdr[3];
     int rc = k93_vnc_io_read_exact(c, hdr, 3u);
     if (rc != K93_VNC_OK) {
         return rc;
     }
     uint16_t num_rects = k93_be16(hdr + 1u);
+    uint64_t decode_start_us = k93_vnc_now_us();
+    uint32_t pixel_rects = 0u;
+    uint64_t rect_pixels_total = 0u;
 
     for (uint16_t i = 0u; i < num_rects; i++) {
         uint8_t rhdr[12];
@@ -3567,24 +4048,38 @@ static int k93_vnc_handle_fb_update(K93VNCClient *c) {
         switch (enc) {
             case K93_VNC_ENC_RAW:
                 rc = k93_vnc_decode_raw(c, rx, ry, rw, rh);
+                pixel_rects++;
+                rect_pixels_total += (uint64_t)rw * (uint64_t)rh;
                 break;
             case K93_VNC_ENC_COPYRECT:
                 rc = k93_vnc_decode_copyrect(c, rx, ry, rw, rh);
+                pixel_rects++;
+                rect_pixels_total += (uint64_t)rw * (uint64_t)rh;
                 break;
             case K93_VNC_ENC_RRE:
                 rc = k93_vnc_decode_rre(c, rx, ry, rw, rh);
+                pixel_rects++;
+                rect_pixels_total += (uint64_t)rw * (uint64_t)rh;
                 break;
             case K93_VNC_ENC_HEXTILE:
                 rc = k93_vnc_decode_hextile(c, rx, ry, rw, rh);
+                pixel_rects++;
+                rect_pixels_total += (uint64_t)rw * (uint64_t)rh;
                 break;
             case K93_VNC_ENC_ZLIB:
                 rc = k93_vnc_decode_zlib(c, rx, ry, rw, rh);
+                pixel_rects++;
+                rect_pixels_total += (uint64_t)rw * (uint64_t)rh;
                 break;
             case K93_VNC_ENC_ZRLE:
                 rc = k93_vnc_decode_zrle(c, rx, ry, rw, rh);
+                pixel_rects++;
+                rect_pixels_total += (uint64_t)rw * (uint64_t)rh;
                 break;
             case K93_VNC_ENC_TIGHT:
                 rc = k93_vnc_decode_tight(c, rx, ry, rw, rh);
+                pixel_rects++;
+                rect_pixels_total += (uint64_t)rw * (uint64_t)rh;
                 break;
             case K93_VNC_ENC_DESKTOP_SIZE:
                 rc = k93_vnc_resize_fb(c, rw, rh);
@@ -3605,13 +4100,52 @@ static int k93_vnc_handle_fb_update(K93VNCClient *c) {
         }
     }
 
+    uint64_t now = k93_vnc_now_us();
+    if (pixel_rects > 0u && now >= decode_start_us) {
+        double dec_ms = (double)(now - decode_start_us) / 1000.0;
+        if (dec_ms < 0.01) {
+            dec_ms = 0.01;
+        }
+        if (!c->has_decode_sample) {
+            c->decode_ms_ema = (float)dec_ms;
+            c->has_decode_sample = true;
+        } else {
+            c->decode_ms_ema = 0.75f * c->decode_ms_ema + 0.25f * (float)dec_ms;
+        }
+    }
+
     c->frames_received++;
     c->fps_frame_accum++;
-    uint64_t now = k93_vnc_now_us();
-    if (now > c->last_fps_us && (now - c->last_fps_us) >= 1000000u) {
+    if (c->awaiting_still_frame) {
+        c->awaiting_still_frame = false;
+        c->rapid_frame_streak = 0u;
+    } else if (pixel_rects > 0u) {
+        uint64_t since_prev = (now > c->last_frame_us) ? (now - c->last_frame_us) : 0u;
+        if (since_prev > 0u && since_prev <= 250000u) {
+            c->rapid_frame_streak++;
+        } else {
+            c->rapid_frame_streak = 1u;
+        }
+        c->last_activity_us = now;
+        if (c->still_refined && !c->cfg.lossless_444) {
+            uint64_t fb_area = (uint64_t)c->fb_width * (uint64_t)c->fb_height;
+            if (c->rapid_frame_streak >= 2u ||
+                (fb_area > 0u && rect_pixels_total * 10u >= fb_area)) {
+                c->need_fast_return = true;
+            }
+        }
+    }
+    c->last_frame_us = now;
+
+    if (now > c->last_fps_us && (now - c->last_fps_us) >= 500000u) {
         double dt = (double)(now - c->last_fps_us) / 1000000.0;
         c->current_fps = (float)((double)c->fps_frame_accum / dt);
+        uint64_t dbytes = (c->bytes_received >= c->window_bytes_start)
+                              ? (c->bytes_received - c->window_bytes_start)
+                              : 0u;
+        c->current_bitrate_kbps = (uint32_t)(((double)dbytes * 8.0 / 1000.0) / dt);
         c->fps_frame_accum = 0u;
+        c->window_bytes_start = c->bytes_received;
         c->last_fps_us = now;
     }
     return K93_VNC_OK;
@@ -3699,8 +4233,11 @@ void k93_vnc_config_init(K93VNCConfig *cfg) {
     cfg->allow_self_signed = false;
     cfg->allow_plain_fallback = true;
     cfg->lossless_444 = true;
-    cfg->compress_level = 6u;
-    cfg->jpeg_quality = 8u;
+    cfg->auto_still_444_refine = false;
+    cfg->still_refine_delay_ms = K93_VNC_DEFAULT_STILL_REFINE_MS;
+    cfg->is_macos_host = false;
+    cfg->compress_level = 1u;
+    cfg->jpeg_quality = 6u;
     cfg->timeout_ms = K93_VNC_DEFAULT_TIMEOUT_MS;
 }
 
@@ -3719,13 +4256,30 @@ K93VNCClient *k93_vnc_client_create(const K93VNCConfig *cfg) {
     c->cfg = *cfg;
     c->raw_fd = -1;
     c->wake_fd = -1;
+    c->fb_bpp = c->cfg.lossless_444 ? 4u : 2u;
+    c->fb_pixfmt = c->cfg.lossless_444 ? K93_DESK_PIXFMT_RGBA8 : K93_DESK_PIXFMT_RGB565;
     if (c->cfg.port == 0u) {
         c->cfg.port = K93_DESK_PORT_VNC;
     }
     if (c->cfg.timeout_ms == 0u) {
         c->cfg.timeout_ms = K93_VNC_DEFAULT_TIMEOUT_MS;
     }
+    if (c->cfg.still_refine_delay_ms == 0u) {
+        c->cfg.still_refine_delay_ms = K93_VNC_DEFAULT_STILL_REFINE_MS;
+    }
     return c;
+}
+
+static void k93_vnc_free_scratch(K93VNCClient *client) {
+    if (!client) {
+        return;
+    }
+    free(client->jpeg_buf);
+    client->jpeg_buf = NULL;
+    client->jpeg_buf_cap = 0u;
+    free(client->jpeg_rgba_buf);
+    client->jpeg_rgba_buf = NULL;
+    client->jpeg_rgba_cap = 0u;
 }
 
 static void k93_vnc_reset_transport(K93VNCClient *client) {
@@ -3733,9 +4287,18 @@ static void k93_vnc_reset_transport(K93VNCClient *client) {
         return;
     }
     client->connected = false;
-#if defined(HAVE_MBEDTLS) && HAVE_MBEDTLS
-    k93_vnc_tls_cleanup(client);
-#endif
+    client->srv_rfb_major = 0;
+    client->srv_rfb_minor = 0;
+    client->ard_generator = 0u;
+    client->ard_key_len = 0u;
+    client->srv_sec_count = 0u;
+    memset(client->srv_sec_types, 0, sizeof(client->srv_sec_types));
+    client->awaiting_req_response = false;
+    client->awaiting_non_inc_response = false;
+    client->still_refined = false;
+    client->awaiting_still_frame = false;
+    client->need_fast_return = false;
+    client->tls_active = false;
     pthread_mutex_lock(&client->fd_mu);
     client->raw_fd = -1;
     if (client->stream) {
@@ -3744,6 +4307,7 @@ static void k93_vnc_reset_transport(K93VNCClient *client) {
     }
     pthread_mutex_unlock(&client->fd_mu);
     k93_vnc_free_zstreams(client);
+    k93_vnc_free_scratch(client);
 }
 
 void k93_vnc_disconnect(K93VNCClient *client) {
@@ -3759,9 +4323,10 @@ void k93_vnc_client_destroy(K93VNCClient *client) {
         return;
     }
     k93_vnc_disconnect(client);
-    free(client->fb_rgba);
-    client->fb_rgba = NULL;
+    free(client->fb_buf);
+    client->fb_buf = NULL;
     client->fb_bytes = 0u;
+    k93_vnc_free_scratch(client);
     k93_vnc_secure_zero(client->cfg.password, sizeof(client->cfg.password));
     k93_vnc_secure_zero(client->cfg.username, sizeof(client->cfg.username));
     pthread_mutex_destroy(&client->fd_mu);
@@ -3786,6 +4351,19 @@ void k93_vnc_set_wake_fd(K93VNCClient *client, int wake_fd) {
         return;
     }
     client->wake_fd = wake_fd;
+}
+
+static void k93_vnc_tune_socket(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    int rcvbuf = 262144;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 }
 
 static int k93_vnc_tcp_connect_interruptible(K93VNCClient *client, int *out_fd) {
@@ -3854,12 +4432,22 @@ static int k93_vnc_tcp_connect_interruptible(K93VNCClient *client, int *out_fd) 
             if (orig_fl >= 0) {
                 (void)fcntl(fd, F_SETFL, orig_fl);
             }
+            k93_vnc_tune_socket(fd);
             freeaddrinfo(res);
             *out_fd = fd;
             return K93_VNC_OK;
         }
 
         if (errno == EINPROGRESS) {
+            uint64_t addr_deadline_us = deadline_us;
+            if (ai->ai_next != NULL && deadline_us > now_us) {
+                uint64_t rem_us = deadline_us - now_us;
+                uint64_t slice_us = rem_us / 2u;
+                if (slice_us < 1500000u) {
+                    slice_us = (rem_us < 1500000u) ? rem_us : 1500000u;
+                }
+                addr_deadline_us = now_us + slice_us;
+            }
             for (;;) {
                 if (k93_vnc_is_interrupted(client)) {
                     cancelled = true;
@@ -3870,9 +4458,13 @@ static int k93_vnc_tcp_connect_interruptible(K93VNCClient *client, int *out_fd) 
                     timed_out = true;
                     break;
                 }
-                uint64_t rem_ms = (deadline_us - now_us + 999u) / 1000u;
-                if (rem_ms > 250u) {
-                    rem_ms = 250u;
+                if (now_us >= addr_deadline_us) {
+                    last_errno = ETIMEDOUT;
+                    break;
+                }
+                uint64_t rem_ms = (addr_deadline_us - now_us + 999u) / 1000u;
+                if (rem_ms > 200u) {
+                    rem_ms = 200u;
                 }
                 struct pollfd pfds[2];
                 nfds_t nfds = 1u;
@@ -3916,6 +4508,7 @@ static int k93_vnc_tcp_connect_interruptible(K93VNCClient *client, int *out_fd) 
                         if (orig_fl >= 0) {
                             (void)fcntl(fd, F_SETFL, orig_fl);
                         }
+                        k93_vnc_tune_socket(fd);
                         freeaddrinfo(res);
                         *out_fd = fd;
                         return K93_VNC_OK;
@@ -4027,6 +4620,8 @@ int k93_vnc_attach_fd_and_handshake(K93VNCClient *client, int fd, bool take_owne
     k93_vnc_reset_transport(client);
     client->last_error[0] = '\0';
 
+    k93_vnc_tune_socket(fd);
+
     K93TLSStream *stream = NULL;
     int rc = k93_stream_attach_fd(fd, take_ownership, client->cfg.timeout_ms, &stream);
     if (rc != K93_STREAM_OK || !stream) {
@@ -4074,7 +4669,17 @@ int k93_vnc_request_update(K93VNCClient *client,
     k93_put_be16(msg + 4u, y);
     k93_put_be16(msg + 6u, w);
     k93_put_be16(msg + 8u, h);
-    return k93_vnc_io_write_all(client, msg, sizeof(msg));
+    uint64_t sent_us = k93_vnc_now_us();
+    int rc = k93_vnc_io_write_all(client, msg, sizeof(msg));
+    if (rc == K93_VNC_OK) {
+        client->last_req_sent_us = sent_us;
+        client->last_req_incremental = incremental;
+        client->awaiting_req_response = true;
+        if (!incremental) {
+            client->awaiting_non_inc_response = true;
+        }
+    }
+    return rc;
 }
 
 int k93_vnc_poll_message(K93VNCClient *client, uint32_t timeout_ms) {
@@ -4086,39 +4691,51 @@ int k93_vnc_poll_message(K93VNCClient *client, uint32_t timeout_ms) {
     }
 
     if (!k93_vnc_has_buffered_tls_bytes(client)) {
-        struct pollfd pfds[2];
-        nfds_t nfds = 1u;
-        pfds[0].fd = client->raw_fd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
-        if (client->wake_fd >= 0) {
-            pfds[1].fd = client->wake_fd;
-            pfds[1].events = POLLIN;
-            pfds[1].revents = 0;
-            nfds = 2u;
-        }
         int wait_ms = (timeout_ms > (uint32_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
-        int pr = poll(pfds, nfds, wait_ms);
-        if (pr == 0) {
-            return 0;
-        }
-        if (pr < 0) {
-            if (errno == EINTR) {
+        if (client->wake_fd < 0) {
+            int wr = k93_stream_wait_readable(client->stream, wait_ms);
+            if (wr == 0) {
                 return 0;
             }
-            return K93_VNC_ERR_IO;
-        }
-        if (nfds == 2u && (pfds[1].revents & POLLIN) != 0 && (pfds[0].revents & POLLIN) == 0) {
-            return 0;
-        }
-        if ((pfds[0].revents & (POLLERR | POLLNVAL)) != 0) {
-            return K93_VNC_ERR_IO;
-        }
-        if ((pfds[0].revents & POLLIN) == 0 && (pfds[0].revents & POLLHUP) != 0) {
-            return K93_VNC_ERR_CLOSED;
-        }
-        if ((pfds[0].revents & POLLIN) == 0) {
-            return 0;
+            if (wr < 0) {
+                return (wr == K93_STREAM_ERR_CLOSED) ? K93_VNC_ERR_CLOSED : K93_VNC_ERR_IO;
+            }
+        } else {
+            int imm = k93_stream_wait_readable(client->stream, 0);
+            if (imm < 0) {
+                return (imm == K93_STREAM_ERR_CLOSED) ? K93_VNC_ERR_CLOSED : K93_VNC_ERR_IO;
+            }
+            if (imm == 0) {
+                struct pollfd pfds[2];
+                pfds[0].fd = client->raw_fd;
+                pfds[0].events = POLLIN;
+                pfds[0].revents = 0;
+                pfds[1].fd = client->wake_fd;
+                pfds[1].events = POLLIN;
+                pfds[1].revents = 0;
+                int pr = poll(pfds, 2u, wait_ms);
+                if (pr == 0) {
+                    return 0;
+                }
+                if (pr < 0) {
+                    if (errno == EINTR) {
+                        return 0;
+                    }
+                    return K93_VNC_ERR_IO;
+                }
+                if ((pfds[1].revents & POLLIN) != 0 && (pfds[0].revents & POLLIN) == 0) {
+                    return 0;
+                }
+                if ((pfds[0].revents & (POLLERR | POLLNVAL)) != 0) {
+                    return K93_VNC_ERR_IO;
+                }
+                if ((pfds[0].revents & POLLIN) == 0 && (pfds[0].revents & POLLHUP) != 0) {
+                    return K93_VNC_ERR_CLOSED;
+                }
+                if ((pfds[0].revents & POLLIN) == 0) {
+                    return 0;
+                }
+            }
         }
     }
 
@@ -4156,14 +4773,105 @@ int k93_vnc_set_lossless_mode(K93VNCClient *client, bool lossless_444) {
         return K93_VNC_ERR_INVALID;
     }
     client->cfg.lossless_444 = lossless_444;
+    client->still_refined = false;
+    client->awaiting_still_frame = false;
+    client->need_fast_return = false;
     if (!client->connected) {
+        client->fb_bpp = lossless_444 ? 4u : 2u;
+        client->fb_pixfmt = lossless_444 ? K93_DESK_PIXFMT_RGBA8 : K93_DESK_PIXFMT_RGB565;
         return K93_VNC_OK;
     }
-    int rc = k93_vnc_send_set_encodings(client);
+    int rc = k93_vnc_apply_format_and_encodings(client, lossless_444);
     if (rc != K93_VNC_OK) {
         return rc;
     }
     return k93_vnc_request_update(client, false, 0u, 0u, client->fb_width, client->fb_height);
+}
+
+int k93_vnc_set_auto_still_refinement(K93VNCClient *client, bool enabled, uint32_t delay_ms) {
+    if (!client) {
+        return K93_VNC_ERR_INVALID;
+    }
+    client->cfg.auto_still_444_refine = enabled;
+    client->cfg.still_refine_delay_ms = (delay_ms > 0u) ? delay_ms : K93_VNC_DEFAULT_STILL_REFINE_MS;
+    if (!enabled && client->still_refined && !client->cfg.lossless_444) {
+        client->still_refined = false;
+        client->awaiting_still_frame = false;
+        client->need_fast_return = false;
+        if (client->connected) {
+            int rc = k93_vnc_apply_format_and_encodings(client, false);
+            if (rc == K93_VNC_OK && client->fb_buf && client->fb_width > 0u && client->fb_height > 0u) {
+                k93_vnc_emit_dirty_rect(client, 0u, 0u, client->fb_width, client->fb_height);
+            }
+            return rc;
+        }
+    }
+    return K93_VNC_OK;
+}
+
+int k93_vnc_tick_still_refinement(K93VNCClient *client, uint64_t now_us) {
+    if (!client || !client->connected) {
+        return 0;
+    }
+    if (client->cfg.lossless_444 || !client->cfg.auto_still_444_refine) {
+        return 0;
+    }
+    if (now_us == 0u) {
+        now_us = k93_vnc_now_us();
+    }
+
+    /* Fast return to 16bpp RGB565 once motion/input resumes after a crisp still snap.
+     * Must wait until NO FramebufferUpdateRequest is in flight (awaiting_req_response == false)
+     * so we never change c->pf while macOS screensharingd is mid-flight sending a 32bpp frame. */
+    if (client->need_fast_return && client->still_refined &&
+        !client->awaiting_req_response && !client->awaiting_non_inc_response) {
+        client->need_fast_return = false;
+        client->still_refined = false;
+        client->awaiting_still_frame = false;
+        int rc = k93_vnc_apply_format_and_encodings(client, false);
+        if (rc != K93_VNC_OK) {
+            return rc;
+        }
+        /* Re-emit the locally converted full RGB565 framebuffer so GLES texture switches cleanly
+         * from RGBA8 -> RGB565 with zero black flash and zero extra network round-trip. */
+        if (client->fb_buf && client->fb_width > 0u && client->fb_height > 0u) {
+            k93_vnc_emit_dirty_rect(client, 0u, 0u, client->fb_width, client->fb_height);
+        }
+        return 1;
+    }
+
+    /* Trigger crisp 32bpp RGBA8888 4:4:4 refinement after 350ms idle */
+    if (!client->still_refined &&
+        !client->awaiting_non_inc_response &&
+        client->frames_received >= 1u) {
+        uint64_t delay_us = (uint64_t)(client->cfg.still_refine_delay_ms > 0u
+                                           ? client->cfg.still_refine_delay_ms
+                                           : K93_VNC_DEFAULT_STILL_REFINE_MS) * 1000u;
+        bool idle_activity = (now_us >= client->last_activity_us &&
+                              (now_us - client->last_activity_us) >= delay_us);
+        bool idle_req = (!client->awaiting_req_response ||
+                         (now_us >= client->last_req_sent_us &&
+                          (now_us - client->last_req_sent_us) >= delay_us));
+        if (idle_activity && idle_req) {
+            client->still_refined = true;
+            client->awaiting_still_frame = true;
+            client->need_fast_return = false;
+            int rc = k93_vnc_apply_format_and_encodings(client, true);
+            if (rc != K93_VNC_OK) {
+                client->still_refined = false;
+                client->awaiting_still_frame = false;
+                return rc;
+            }
+            rc = k93_vnc_request_update(client, false, 0u, 0u, client->fb_width, client->fb_height);
+            if (rc != K93_VNC_OK) {
+                client->still_refined = false;
+                client->awaiting_still_frame = false;
+                return rc;
+            }
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int k93_vnc_send_key_event(K93VNCClient *client, uint32_t keysym, bool down) {
@@ -4280,12 +4988,94 @@ static int k93_vnc_send_combo_keys(K93VNCClient *c, const uint32_t *keys, size_t
     return K93_VNC_OK;
 }
 
+static bool k93_vnc_is_modifier_keysym(uint32_t sym) {
+    return (sym >= 0xFFE1u && sym <= 0xFFEEu);
+}
+
+static uint32_t k93_vnc_vk_to_keysym(uint16_t vk, bool macos_server) {
+    switch (vk) {
+        case 0x08u: return 0xFF08u; /* BackSpace */
+        case 0x09u: return 0xFF09u; /* Tab */
+        case 0x0Du: return 0xFF0Du; /* Return */
+        case 0x10u: return 0xFFE1u; /* Shift_L */
+        case 0x11u: return 0xFFE3u; /* Control_L */
+        case 0x12u: return 0xFFE9u; /* Alt_L / Option */
+        case 0x1Bu: return 0xFF1Bu; /* Escape */
+        case 0x20u: return 0x0020u; /* Space */
+        case 0x21u: return 0xFF55u; /* Page_Up */
+        case 0x22u: return 0xFF56u; /* Page_Down */
+        case 0x23u: return 0xFF57u; /* End */
+        case 0x24u: return 0xFF50u; /* Home */
+        case 0x25u: return 0xFF51u; /* Left */
+        case 0x26u: return 0xFF52u; /* Up */
+        case 0x27u: return 0xFF53u; /* Right */
+        case 0x28u: return 0xFF54u; /* Down */
+        case 0x2Eu: return 0xFFFFu; /* Delete */
+        case 0x5Bu: return macos_server ? 0xFFE7u : 0xFFEBu; /* Command / Super_L */
+        case 0x5Cu: return macos_server ? 0xFFE8u : 0xFFECu; /* Command_R / Super_R */
+        default:
+            if (vk >= 0x70u && vk <= 0x7Bu) {
+                return 0xFFBEu + (uint32_t)(vk - 0x70u); /* F1..F12 */
+            }
+            if (vk >= 'A' && vk <= 'Z') {
+                return (uint32_t)(vk + ('a' - 'A'));
+            }
+            if (vk >= '0' && vk <= '9') {
+                return (uint32_t)vk;
+            }
+            return k93_vnc_unicode_to_keysym((uint32_t)vk);
+    }
+}
+
+static int k93_vnc_send_modifiers(K93VNCClient *client, uint8_t modifiers, bool down) {
+    static const uint8_t kModOrder[4] = {
+        K93_DESK_MOD_CTRL,
+        K93_DESK_MOD_ALT,
+        K93_DESK_MOD_SHIFT,
+        K93_DESK_MOD_SUPER
+    };
+    if (modifiers == K93_DESK_MOD_NONE) {
+        return K93_VNC_OK;
+    }
+    if (down) {
+        for (size_t i = 0u; i < 4u; i++) {
+            if ((modifiers & kModOrder[i]) != 0u) {
+                uint32_t msym = k93_vnc_modifier_to_keysym(kModOrder[i], client->is_macos_server);
+                if (msym != 0u) {
+                    int rc = k93_vnc_send_key_event(client, msym, true);
+                    if (rc != K93_VNC_OK) {
+                        return rc;
+                    }
+                }
+            }
+        }
+    } else {
+        for (size_t i = 4u; i > 0u; i--) {
+            if ((modifiers & kModOrder[i - 1u]) != 0u) {
+                uint32_t msym = k93_vnc_modifier_to_keysym(kModOrder[i - 1u], client->is_macos_server);
+                if (msym != 0u) {
+                    int rc = k93_vnc_send_key_event(client, msym, false);
+                    if (rc != K93_VNC_OK) {
+                        return rc;
+                    }
+                }
+            }
+        }
+    }
+    return K93_VNC_OK;
+}
+
 int k93_vnc_send_input_event(K93VNCClient *client, const K93DeskInputEvent *ev) {
     if (!client || !ev) {
         return K93_VNC_ERR_INVALID;
     }
     if (!client->connected) {
         return K93_VNC_ERR_CLOSED;
+    }
+
+    client->last_activity_us = k93_vnc_now_us();
+    if (client->still_refined && !client->cfg.lossless_444) {
+        client->need_fast_return = true;
     }
 
     switch (ev->kind) {
@@ -4354,12 +5144,32 @@ int k93_vnc_send_input_event(K93VNCClient *client, const K93DeskInputEvent *ev) 
         case K93_DESK_INPUT_KEY: {
             uint32_t sym = ev->keysym;
             if (sym == 0u && ev->vk_code != 0u) {
-                sym = k93_vnc_unicode_to_keysym((uint32_t)ev->vk_code);
+                sym = k93_vnc_vk_to_keysym(ev->vk_code, client->is_macos_server);
             }
             if (sym == 0u) {
                 return K93_VNC_ERR_INVALID;
             }
-            return k93_vnc_send_key_event(client, sym, ev->pressed);
+            if (client->is_macos_server) {
+                if (sym == 0xFFEBu) {
+                    sym = 0xFFE7u; /* macOS screensharingd maps Meta_L (0xFFE7) -> Command */
+                } else if (sym == 0xFFECu) {
+                    sym = 0xFFE8u; /* Meta_R -> Command_R */
+                }
+            }
+            uint8_t mods = k93_vnc_is_modifier_keysym(sym) ? K93_DESK_MOD_NONE : ev->modifiers;
+            if (ev->pressed) {
+                int rc = k93_vnc_send_modifiers(client, mods, true);
+                if (rc != K93_VNC_OK) {
+                    return rc;
+                }
+                return k93_vnc_send_key_event(client, sym, true);
+            } else {
+                int rc = k93_vnc_send_key_event(client, sym, false);
+                if (rc != K93_VNC_OK) {
+                    return rc;
+                }
+                return k93_vnc_send_modifiers(client, mods, false);
+            }
         }
 
         case K93_DESK_INPUT_TEXT_UTF8: {
@@ -4367,23 +5177,34 @@ int k93_vnc_send_input_event(K93VNCClient *client, const K93DeskInputEvent *ev) 
             if (len > K93_DESK_MAX_UTF8_TEXT) {
                 len = K93_DESK_MAX_UTF8_TEXT;
             }
+            int mrc = k93_vnc_send_modifiers(client, ev->modifiers, true);
+            if (mrc != K93_VNC_OK) {
+                return mrc;
+            }
             size_t pos = 0u;
+            int out_rc = K93_VNC_OK;
             while (pos < len) {
                 uint8_t b0 = (uint8_t)ev->utf8_text[pos];
                 uint32_t cp = 0u;
                 size_t adv = 1u;
                 if (b0 < 0x80u) {
                     cp = b0;
-                } else if ((b0 & 0xE0u) == 0xC0u && pos + 1u < len) {
+                } else if ((b0 & 0xE0u) == 0xC0u && pos + 1u < len &&
+                           (((uint8_t)ev->utf8_text[pos + 1u] & 0xC0u) == 0x80u)) {
                     cp = ((uint32_t)(b0 & 0x1Fu) << 6) |
                          ((uint32_t)((uint8_t)ev->utf8_text[pos + 1u] & 0x3Fu));
                     adv = 2u;
-                } else if ((b0 & 0xF0u) == 0xE0u && pos + 2u < len) {
+                } else if ((b0 & 0xF0u) == 0xE0u && pos + 2u < len &&
+                           (((uint8_t)ev->utf8_text[pos + 1u] & 0xC0u) == 0x80u) &&
+                           (((uint8_t)ev->utf8_text[pos + 2u] & 0xC0u) == 0x80u)) {
                     cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
                          ((uint32_t)((uint8_t)ev->utf8_text[pos + 1u] & 0x3Fu) << 6) |
                          ((uint32_t)((uint8_t)ev->utf8_text[pos + 2u] & 0x3Fu));
                     adv = 3u;
-                } else if ((b0 & 0xF8u) == 0xF0u && pos + 3u < len) {
+                } else if ((b0 & 0xF8u) == 0xF0u && pos + 3u < len &&
+                           (((uint8_t)ev->utf8_text[pos + 1u] & 0xC0u) == 0x80u) &&
+                           (((uint8_t)ev->utf8_text[pos + 2u] & 0xC0u) == 0x80u) &&
+                           (((uint8_t)ev->utf8_text[pos + 3u] & 0xC0u) == 0x80u)) {
                     cp = ((uint32_t)(b0 & 0x07u) << 18) |
                          ((uint32_t)((uint8_t)ev->utf8_text[pos + 1u] & 0x3Fu) << 12) |
                          ((uint32_t)((uint8_t)ev->utf8_text[pos + 2u] & 0x3Fu) << 6) |
@@ -4393,17 +5214,18 @@ int k93_vnc_send_input_event(K93VNCClient *client, const K93DeskInputEvent *ev) 
                 pos += adv;
                 uint32_t sym = k93_vnc_unicode_to_keysym(cp);
                 if (sym != 0u) {
-                    int rc = k93_vnc_send_key_event(client, sym, true);
-                    if (rc != K93_VNC_OK) {
-                        return rc;
+                    out_rc = k93_vnc_send_key_event(client, sym, true);
+                    if (out_rc != K93_VNC_OK) {
+                        break;
                     }
-                    rc = k93_vnc_send_key_event(client, sym, false);
-                    if (rc != K93_VNC_OK) {
-                        return rc;
+                    out_rc = k93_vnc_send_key_event(client, sym, false);
+                    if (out_rc != K93_VNC_OK) {
+                        break;
                     }
                 }
             }
-            return K93_VNC_OK;
+            int rel_rc = k93_vnc_send_modifiers(client, ev->modifiers, false);
+            return (out_rc != K93_VNC_OK) ? out_rc : rel_rc;
         }
 
         case K93_DESK_INPUT_SPECIAL_COMBO: {
@@ -4417,7 +5239,7 @@ int k93_vnc_send_input_event(K93VNCClient *client, const K93DeskInputEvent *ev) 
                     return k93_vnc_send_combo_keys(client, k, 2u);
                 }
                 case K93_DESK_COMBO_WIN_KEY: {
-                    const uint32_t k[1] = { 0xFFEBu };
+                    const uint32_t k[1] = { client->is_macos_server ? 0xFFE7u : 0xFFEBu };
                     return k93_vnc_send_combo_keys(client, k, 1u);
                 }
                 case K93_DESK_COMBO_ESC: {
@@ -4467,7 +5289,19 @@ uint16_t k93_vnc_fb_height(const K93VNCClient *client) {
 }
 
 const uint8_t *k93_vnc_fb_pixels(const K93VNCClient *client) {
-    return client ? client->fb_rgba : NULL;
+    return client ? client->fb_buf : NULL;
+}
+
+K93DeskPixelFormat k93_vnc_fb_pixel_format(const K93VNCClient *client) {
+    return client ? client->fb_pixfmt : K93_DESK_PIXFMT_RGBA8;
+}
+
+uint8_t k93_vnc_fb_bpp_bytes(const K93VNCClient *client) {
+    return client ? client->fb_bpp : 4u;
+}
+
+const K93VNCPixelFormat *k93_vnc_active_pixel_format(const K93VNCClient *client) {
+    return client ? &client->pf : NULL;
 }
 
 const char *k93_vnc_desktop_name(const K93VNCClient *client) {
@@ -4490,6 +5324,18 @@ bool k93_vnc_is_connected(const K93VNCClient *client) {
     return client ? client->connected : false;
 }
 
+bool k93_vnc_is_macos_server(const K93VNCClient *client) {
+    return client ? client->is_macos_server : false;
+}
+
+bool k93_vnc_is_update_in_flight(const K93VNCClient *client) {
+    return client ? client->awaiting_req_response : false;
+}
+
+bool k93_vnc_is_still_refined(const K93VNCClient *client) {
+    return client ? client->still_refined : false;
+}
+
 bool k93_vnc_supports_extended_desktop_size(const K93VNCClient *client) {
     return client ? client->supports_ext_desktop_size : false;
 }
@@ -4509,7 +5355,6 @@ void k93_vnc_get_stats(const K93VNCClient *client, K93DeskSessionStats *out_stat
         return;
     }
     out_stats->state = client->connected ? K93_DESK_STATE_STREAMING : K93_DESK_STATE_DISCONNECTED;
-    out_stats->fps = client->current_fps;
     out_stats->frames_received = client->frames_received;
     out_stats->frames_decoded = client->frames_received;
     out_stats->dirty_rects_received = client->dirty_rects_received;
@@ -4517,20 +5362,42 @@ void k93_vnc_get_stats(const K93VNCClient *client, K93DeskSessionStats *out_stat
     out_stats->bytes_sent = client->bytes_sent;
     out_stats->video_width = client->fb_width;
     out_stats->video_height = client->fb_height;
-    out_stats->is_still_444 = client->cfg.lossless_444;
+    out_stats->is_still_444 = k93_vnc_active_is_lossless(client);
     out_stats->using_h264 = false;
     out_stats->is_tls_encrypted = client->tls_active;
+    out_stats->rtt_ms = client->rtt_ms_ema;
+    out_stats->decode_ms = client->decode_ms_ema;
 
     uint64_t now = k93_vnc_now_us();
-    if (client->connect_start_us > 0u && now > client->connect_start_us) {
+    if (client->last_frame_us > 0u && now > client->last_frame_us &&
+        (now - client->last_frame_us) > 2500000u) {
+        out_stats->fps = 0.0f;
+    } else if (client->current_fps > 0.0f) {
+        out_stats->fps = client->current_fps;
+    } else if (client->frames_received > 0u && client->connect_start_us > 0u &&
+               now > client->connect_start_us) {
         double secs = (double)(now - client->connect_start_us) / 1000000.0;
-        if (secs >= 0.25) {
+        if (secs >= 0.05) {
+            out_stats->fps = (float)((double)client->frames_received / secs);
+        }
+    }
+
+    if (client->current_bitrate_kbps > 0u) {
+        out_stats->bitrate_kbps = client->current_bitrate_kbps;
+    } else if (client->connect_start_us > 0u && now > client->connect_start_us) {
+        double secs = (double)(now - client->connect_start_us) / 1000000.0;
+        if (secs >= 0.1) {
             out_stats->bitrate_kbps = (uint32_t)(((double)client->bytes_received * 8.0 / 1000.0) / secs);
         }
     }
 
-    snprintf(out_stats->mode_name, sizeof(out_stats->mode_name), "%s",
-             client->cfg.lossless_444 ? "VNC 4:4:4 Lossless" : "VNC Tight/ZRLE");
+    const char *mode_label = "VNC RGB565 Fast";
+    if (client->cfg.lossless_444) {
+        mode_label = "VNC 4:4:4";
+    } else if (client->still_refined) {
+        mode_label = "VNC RGB565+4:4:4";
+    }
+    snprintf(out_stats->mode_name, sizeof(out_stats->mode_name), "%s", mode_label);
     snprintf(out_stats->status_message, sizeof(out_stats->status_message), "%s",
              client->connected
                  ? (client->desktop_name[0] ? client->desktop_name : "VNC Streaming")

@@ -3,7 +3,7 @@
 
 /*
  * K93DeskProtocol.h
- * K93Desk v1.1.0 - Shared Pure-C99 & Objective-C Protocol Types
+ * K93Desk v1.3.0 - Shared Pure-C99 & Objective-C Protocol Types
  *
  * Target: Apple iPad 2 (iPad2,4, armv7, iOS 8.4.1, 1024x768 1x IPS LCD)
  * Strict pure-C99 header: zero Apple/ObjC dependencies, safe to include from
@@ -20,8 +20,13 @@ extern "C" {
 #endif
 
 /* =========================================================================
- * iPad 2 Native Geometry, Stream Envelope & Field Limits
+ * Version & iPad 2 Native Geometry, Stream Envelope & Field Limits
  * ========================================================================= */
+
+#define K93_DESK_VERSION_MAJOR          1u
+#define K93_DESK_VERSION_MINOR          3u
+#define K93_DESK_VERSION_PATCH          0u
+#define K93_DESK_VERSION_STRING         "1.3.0"
 
 #define K93_DESK_DEFAULT_WIDTH          1024u
 #define K93_DESK_DEFAULT_HEIGHT         768u
@@ -134,8 +139,9 @@ typedef struct K93DeskVideoFrame {
 } K93DeskVideoFrame;
 
 typedef enum K93DeskPixelFormat {
-    K93_DESK_PIXFMT_RGBA8 = 0,
-    K93_DESK_PIXFMT_BGRA8 = 1
+    K93_DESK_PIXFMT_RGBA8  = 0,
+    K93_DESK_PIXFMT_BGRA8  = 1,
+    K93_DESK_PIXFMT_RGB565 = 2
 } K93DeskPixelFormat;
 
 typedef struct K93DeskDirtyRect {
@@ -253,7 +259,27 @@ typedef struct K93DeskSessionStats {
     bool                   is_tls_encrypted;
     char                   mode_name[K93_DESK_MODE_NAME_MAX];
     char                   status_message[K93_DESK_STATUS_MSG_MAX];
+    float                  upload_ms;
+    uint64_t               still444_tiles;
 } K93DeskSessionStats;
+
+/* Pure-C99 mirror of K93DeskErrorCode (K93DeskBackendProtocol.h) */
+typedef enum K93DeskErrorCodeC {
+    K93_DESK_ERR_INVALID_PROFILE      = 1001,
+    K93_DESK_ERR_PROTOCOL_DISABLED    = 1002,
+    K93_DESK_ERR_UNSUPPORTED_PROTOCOL = 1003,
+    K93_DESK_ERR_CONNECTION_FAILED    = 1004,
+    K93_DESK_ERR_TLS_FAILED           = 1005,
+    K93_DESK_ERR_AUTH_FAILED          = 1006,
+    K93_DESK_ERR_PROTOCOL_VIOLATION   = 1007,
+    K93_DESK_ERR_NOT_CONNECTED        = 1008,
+    K93_DESK_ERR_OUT_OF_MEMORY        = 1009,
+    K93_DESK_ERR_TIMEOUT              = 1010,
+    K93_DESK_ERR_CREDENTIALS_REQUIRED = 1011,
+    K93_DESK_ERR_PAIRING_REQUIRED     = 1012,
+    K93_DESK_ERR_TLS_MISMATCH         = 1013,
+    K93_DESK_ERR_STARTTLS_FAILED      = 1014
+} K93DeskErrorCodeC;
 
 /* =========================================================================
  * Host Profile & Global Settings Data Models
@@ -414,6 +440,49 @@ K93_DESK_INLINE K93DeskProtocolKind k93_desk_preset_protocol(K93DeskHostPreset p
     }
 }
 
+K93_DESK_INLINE const char *k93_desk_error_code_name(int code) {
+    switch (code) {
+        case K93_DESK_ERR_INVALID_PROFILE:      return "invalid_profile";
+        case K93_DESK_ERR_PROTOCOL_DISABLED:    return "protocol_disabled";
+        case K93_DESK_ERR_UNSUPPORTED_PROTOCOL: return "unsupported_protocol";
+        case K93_DESK_ERR_CONNECTION_FAILED:    return "connection_failed";
+        case K93_DESK_ERR_TLS_FAILED:           return "tls_failed";
+        case K93_DESK_ERR_AUTH_FAILED:          return "auth_failed";
+        case K93_DESK_ERR_PROTOCOL_VIOLATION:   return "protocol_violation";
+        case K93_DESK_ERR_NOT_CONNECTED:        return "not_connected";
+        case K93_DESK_ERR_OUT_OF_MEMORY:        return "out_of_memory";
+        case K93_DESK_ERR_TIMEOUT:              return "timeout";
+        case K93_DESK_ERR_CREDENTIALS_REQUIRED: return "credentials_required";
+        case K93_DESK_ERR_PAIRING_REQUIRED:     return "pairing_required";
+        case K93_DESK_ERR_TLS_MISMATCH:         return "tls_mismatch";
+        case K93_DESK_ERR_STARTTLS_FAILED:      return "starttls_failed";
+        default:                                return "unknown";
+    }
+}
+
+K93_DESK_INLINE bool k93_desk_protocol_default_tls(K93DeskProtocolKind kind) {
+    switch (kind) {
+        case K93_DESK_PROTO_BEAM:
+            return false;
+        case K93_DESK_PROTO_MOONLIGHT:
+        case K93_DESK_PROTO_RDP:
+        case K93_DESK_PROTO_VNC:
+        case K93_DESK_PROTO_RUSTDESK:
+        default:
+            return true;
+    }
+}
+
+K93_DESK_INLINE bool k93_desk_preset_default_tls(K93DeskHostPreset preset) {
+    switch (preset) {
+        case K93_DESK_PRESET_K93BEAM_LAN:
+        case K93_DESK_PRESET_MACOS_SCREEN_SHARING:
+            return false;
+        default:
+            return true;
+    }
+}
+
 K93_DESK_INLINE uint16_t k93_desk_preset_default_port(K93DeskHostPreset preset) {
     if (preset == K93_DESK_PRESET_RUSTDESK_OSS) {
         return K93_DESK_PORT_RUSTDESK_HBBS;
@@ -441,7 +510,7 @@ K93_DESK_INLINE void k93_desk_host_profile_init_preset(K93DeskHostProfile *out,
     out->fps = K93_DESK_DEFAULT_FPS;
     out->bitrate_kbps = K93_DESK_DEFAULT_BITRATE_KBPS;
     out->idle_fps = K93_DESK_DEFAULT_IDLE_FPS;
-    out->tls_enabled = true;
+    out->tls_enabled = k93_desk_preset_default_tls(preset);
     out->tls_allow_tofu = true;
     out->audio_enabled = true;
     out->adaptive_idle_dropper = true;
@@ -469,7 +538,7 @@ K93_DESK_INLINE void k93_desk_host_profile_init_preset(K93DeskHostProfile *out,
             }
             out->port = K93_DESK_PORT_VNC;
             out->tls_enabled = false;
-            out->still_444_refinement = true;
+            out->still_444_refinement = false;
             memcpy(out->name, kMacName, name_len);
             out->name[name_len] = '\0';
         }

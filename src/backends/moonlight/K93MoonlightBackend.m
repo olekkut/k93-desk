@@ -1,13 +1,15 @@
 /*
  * K93MoonlightBackend.m
- * K93Desk v1.1.0 - Moonlight / Sunshine / Apollo / Vibepollo / Wolf ObjC ARC Backend
+ * K93Desk v1.2.0 - Moonlight / Sunshine / Apollo / Vibepollo / Wolf ObjC ARC Backend
  *
  * Strictly conforms to <K93DeskBackend>. Runs all network I/O and C99 session
- * state exclusively on a dedicated worker pthread so UI input calls never block
- * the main thread, and guarantees synchronous zero-leak teardown on disconnect.
+ * state exclusively on a dedicated worker pthread with per-iteration
+ * @autoreleasepool hygiene, 60 Hz pointer-move coalescing, real RTT/decode
+ * telemetry, and synchronous zero-leak teardown on disconnect.
  */
 
 #import "backends/moonlight/K93MoonlightBackend.h"
+#import "core/K93DeskTelemetry.h"
 
 #import <K93ApplianceKit.h>
 
@@ -20,9 +22,10 @@
 #include <string.h>
 #include <sys/time.h>
 
-#define K93_ML_BACKEND_INPUT_QUEUE_CAP 64u
+#define K93_ML_BACKEND_INPUT_QUEUE_CAP   64u
 #define K93_ML_BACKEND_STATS_INTERVAL_US 500000ULL
-#define K93_ML_BACKEND_POLL_TIMEOUT_MS 8u
+#define K93_ML_BACKEND_POLL_TIMEOUT_MS   8u
+#define K93_ML_BACKEND_PTR_COALESCE_US   16000ULL
 
 static void k93_ml_backend_secure_zero(void *ptr, size_t len) {
     if (!ptr || len == 0u) {
@@ -62,11 +65,14 @@ static void k93_ml_backend_secure_zero(void *ptr, size_t len) {
     BOOL                     _hasPendingPIN;
     BOOL                     _waitingForPIN;
 
-    /* Bounded non-blocking input ring (drained solely by worker thread) */
+    /* Bounded non-blocking input ring + 60 Hz pointer-move coalescer (drained by worker) */
     K93DeskInputEvent        _inputQueue[K93_ML_BACKEND_INPUT_QUEUE_CAP];
     size_t                   _inputHead;
     size_t                   _inputTail;
     size_t                   _inputCount;
+    BOOL                     _hasPendingPointer;
+    K93DeskInputEvent        _pendingPointer;
+    uint64_t                 _lastPointerEnqUs;
 
     /* Metadata */
     NSString                *_connectedHostName;
@@ -76,6 +82,8 @@ static void k93_ml_backend_secure_zero(void *ptr, size_t len) {
     uint64_t                 _framesDecoded;
     float                    _lastDecodeMs;
     uint64_t                 _lastStatsPushUs;
+    uint64_t                 _connectStartUs;
+    BOOL                     _firstFrameLogged;
 }
 
 - (void)workerMain;
@@ -88,7 +96,7 @@ static void k93_ml_backend_secure_zero(void *ptr, size_t len) {
 
 static void *k93MoonlightWorkerEntry(void *arg) {
     @autoreleasepool {
-        K93MoonlightBackend *backend = (__bridge K93MoonlightBackend *)arg;
+        K93MoonlightBackend *backend = (__bridge_transfer K93MoonlightBackend *)arg;
         [backend workerMain];
     }
     return NULL;
@@ -158,7 +166,7 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
 }
 
 - (void)dealloc {
-    [self disconnect];
+    [self disconnectFromDealloc:YES];
     k93_ml_backend_secure_zero(&_profile, sizeof(_profile));
     k93_ml_backend_secure_zero(_pendingPIN, sizeof(_pendingPIN));
     pthread_cond_destroy(&_pairingCond);
@@ -259,11 +267,26 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     if ([self isStopRequested]) {
         return;
     }
+    pthread_mutex_lock(&_stateLock);
+    _connectionState = K93_DESK_STATE_ERROR;
+    pthread_mutex_unlock(&_stateLock);
+
+    pthread_mutex_lock(&_statsLock);
+    _cachedStats.state = K93_DESK_STATE_ERROR;
+    if (message != nil && message.UTF8String != NULL) {
+        snprintf(_cachedStats.status_message, sizeof(_cachedStats.status_message), "%s", message.UTF8String);
+    }
+    pthread_mutex_unlock(&_statsLock);
+
     NSError *err = [self errorWithCode:code message:message];
-    [self transitionState:K93_DESK_STATE_ERROR message:message];
     id<K93DeskBackendDelegate> del = self.delegate;
     if (del && [del respondsToSelector:@selector(deskBackend:didEncounterError:)]) {
         [del deskBackend:self didEncounterError:err];
+    }
+    /* Re-read delegate: K93DeskSessionManager detaches after emitting ERROR + exact NSError. */
+    id<K93DeskBackendDelegate> delAfter = self.delegate;
+    if (delAfter && [delAfter respondsToSelector:@selector(deskBackend:didChangeState:message:)]) {
+        [delAfter deskBackend:self didChangeState:K93_DESK_STATE_ERROR message:message];
     }
 }
 
@@ -330,6 +353,10 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
         memcpy(_pendingPIN, profile->credential_key, K93_ML_PIN_LEN);
         _pendingPIN[K93_ML_PIN_LEN] = '\0';
         _hasPendingPIN = YES;
+        NSString *pinSecret = [NSString stringWithUTF8String:_pendingPIN];
+        if (pinSecret.length > 0) {
+            [[K93DeskTelemetry sharedTelemetry] registerEphemeralSecret:pinSecret];
+        }
     }
     k93_ml_backend_secure_zero(_profile.credential_key, sizeof(_profile.credential_key));
 
@@ -339,11 +366,16 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     _framesDecoded = 0u;
     _lastDecodeMs = 0.0f;
     _lastStatsPushUs = 0u;
+    _connectStartUs = k93_ml_now_us();
+    _firstFrameLogged = NO;
 
     pthread_mutex_lock(&_inputLock);
     _inputHead = 0u;
     _inputTail = 0u;
     _inputCount = 0u;
+    _hasPendingPointer = NO;
+    _lastPointerEnqUs = 0u;
+    memset(&_pendingPointer, 0, sizeof(_pendingPointer));
     pthread_mutex_unlock(&_inputLock);
 
     pthread_mutex_lock(&_statsLock);
@@ -363,6 +395,12 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
 
     _connectionState = K93_DESK_STATE_CONNECTING;
     pthread_mutex_unlock(&_stateLock);
+
+    [[K93DeskTelemetry sharedTelemetry] recordConnectAttemptForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                                 preset:profile->preset
+                                                                   host:[NSString stringWithUTF8String:cfg.endpoint.host]
+                                                                   port:cfg.endpoint.http_port
+                                                             tlsEnabled:cfg.endpoint.tls_enabled ? YES : NO];
 
     NSString *connectMsg = cfg.endpoint.is_wired_usb
         ? [NSString stringWithFormat:@"Connecting (Wired USB 127.0.0.1:%u)...",
@@ -385,8 +423,10 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
         return NO;
     }
 
-    int rc = pthread_create(&_workerThread, NULL, k93MoonlightWorkerEntry, (__bridge void *)self);
+    void *retainedSelf = (__bridge_retained void *)self;
+    int rc = pthread_create(&_workerThread, NULL, k93MoonlightWorkerEntry, retainedSelf);
     if (rc != 0) {
+        CFRelease(retainedSelf);
         k93_ml_backend_secure_zero(&_profile, sizeof(_profile));
         k93_ml_backend_secure_zero(_pendingPIN, sizeof(_pendingPIN));
         _hasPendingPIN = NO;
@@ -404,10 +444,15 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
 }
 
 - (void)disconnect {
+    [self disconnectFromDealloc:NO];
+}
+
+- (void)disconnectFromDealloc:(BOOL)fromDealloc {
     __sync_lock_test_and_set(&_stopRequested, 1);
 
     pthread_t joinTarget;
     BOOL shouldJoin = NO;
+    BOOL onWorkerThread = NO;
     K93H264Decoder *decoder = nil;
     K93AudioEngine *audio = nil;
     BOOL stopAudio = NO;
@@ -416,7 +461,12 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     pthread_cond_broadcast(&_pairingCond);
     if (_workerRunning) {
         joinTarget = _workerThread;
-        if (!pthread_equal(pthread_self(), joinTarget)) {
+        if (pthread_equal(pthread_self(), joinTarget)) {
+            onWorkerThread = YES;
+            if (fromDealloc) {
+                _workerRunning = NO;
+            }
+        } else {
             shouldJoin = YES;
             _workerRunning = NO;
         }
@@ -425,6 +475,9 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
 
     if (shouldJoin) {
         (void)pthread_join(joinTarget, NULL);
+    } else if (onWorkerThread && fromDealloc) {
+        /* Worker exited its loop and released the final ref to self on its own thread. */
+        (void)pthread_detach(pthread_self());
     }
 
     pthread_mutex_lock(&_stateLock);
@@ -449,6 +502,9 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     _inputHead = 0u;
     _inputTail = 0u;
     _inputCount = 0u;
+    _hasPendingPointer = NO;
+    _lastPointerEnqUs = 0u;
+    memset(&_pendingPointer, 0, sizeof(_pendingPointer));
     memset(_inputQueue, 0, sizeof(_inputQueue));
     pthread_mutex_unlock(&_inputLock);
 
@@ -466,12 +522,33 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
         [audio stopPlayback];
     }
 
-    if (prevState != K93_DESK_STATE_DISCONNECTED) {
+    if (!fromDealloc && prevState != K93_DESK_STATE_DISCONNECTED) {
         id<K93DeskBackendDelegate> del = self.delegate;
         if (del && [del respondsToSelector:@selector(deskBackend:didChangeState:message:)]) {
             [del deskBackend:self didChangeState:K93_DESK_STATE_DISCONNECTED message:@"Disconnected"];
         }
     }
+    [[K93DeskTelemetry sharedTelemetry] flush];
+}
+
+- (void)enqueueInputLocked:(const K93DeskInputEvent *)event {
+    if (_inputCount >= K93_ML_BACKEND_INPUT_QUEUE_CAP) {
+        /* Drop oldest queued event when saturated to preserve low latency */
+        _inputHead = (_inputHead + 1u) % K93_ML_BACKEND_INPUT_QUEUE_CAP;
+        _inputCount--;
+    }
+    _inputQueue[_inputTail] = *event;
+    _inputTail = (_inputTail + 1u) % K93_ML_BACKEND_INPUT_QUEUE_CAP;
+    _inputCount++;
+}
+
+- (void)flushPendingPointerLocked:(uint64_t)nowUs {
+    if (!_hasPendingPointer) {
+        return;
+    }
+    [self enqueueInputLocked:&_pendingPointer];
+    _hasPendingPointer = NO;
+    _lastPointerEnqUs = nowUs;
 }
 
 - (BOOL)sendInputEvent:(const K93DeskInputEvent *)event {
@@ -482,21 +559,46 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
         return NO;
     }
 
+    uint64_t nowUs = k93_ml_now_us();
     pthread_mutex_lock(&_inputLock);
-    if (_inputCount >= K93_ML_BACKEND_INPUT_QUEUE_CAP) {
-        /* Drop oldest queued event when saturated to preserve low latency */
-        _inputHead = (_inputHead + 1u) % K93_ML_BACKEND_INPUT_QUEUE_CAP;
-        _inputCount--;
+    if (event->kind == K93_DESK_INPUT_POINTER_ABS ||
+        event->kind == K93_DESK_INPUT_POINTER_REL) {
+        /* 60 Hz (16 ms) pointer-move coalescing so touch drags never queue stale packets. */
+        BOOL readyNow = (!_hasPendingPointer &&
+                         (_lastPointerEnqUs == 0u || nowUs < _lastPointerEnqUs ||
+                          (nowUs - _lastPointerEnqUs) >= K93_ML_BACKEND_PTR_COALESCE_US));
+        if (readyNow) {
+            [self enqueueInputLocked:event];
+            _lastPointerEnqUs = nowUs;
+        } else {
+            if (_hasPendingPointer && _pendingPointer.kind != event->kind) {
+                [self flushPendingPointerLocked:nowUs];
+            }
+            if (_hasPendingPointer &&
+                _pendingPointer.kind == K93_DESK_INPUT_POINTER_REL &&
+                event->kind == K93_DESK_INPUT_POINTER_REL) {
+                _pendingPointer.dx += event->dx;
+                _pendingPointer.dy += event->dy;
+                _pendingPointer.button_mask = event->button_mask;
+                _pendingPointer.modifiers = event->modifiers;
+            } else {
+                _pendingPointer = *event;
+                _hasPendingPointer = YES;
+            }
+        }
+    } else {
+        /* Flush any coalesced pointer move BEFORE button/wheel/key events. */
+        [self flushPendingPointerLocked:nowUs];
+        [self enqueueInputLocked:event];
     }
-    _inputQueue[_inputTail] = *event;
-    _inputTail = (_inputTail + 1u) % K93_ML_BACKEND_INPUT_QUEUE_CAP;
-    _inputCount++;
     pthread_mutex_unlock(&_inputLock);
     return YES;
 }
 
 - (void)requestKeyframe {
     __sync_lock_test_and_set(&_keyframeRequested, 1);
+    [[K93DeskTelemetry sharedTelemetry] recordKeyframeRequestForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                                  reason:@"manual"];
 }
 
 - (BOOL)toggleStill444Mode:(BOOL)enabled {
@@ -539,6 +641,7 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     _hasPendingPIN = YES;
     pthread_cond_broadcast(&_pairingCond);
     pthread_mutex_unlock(&_stateLock);
+    [[K93DeskTelemetry sharedTelemetry] registerEphemeralSecret:pin];
     return YES;
 }
 
@@ -565,7 +668,25 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
 
     pthread_mutex_lock(&_stateLock);
     K93H264Decoder *decoder = _videoDecoder;
+    BOOL emitFirstFrame = NO;
+    double firstFrameMs = 0.0;
+    if (!_firstFrameLogged) {
+        _firstFrameLogged = YES;
+        emitFirstFrame = YES;
+        uint64_t ffNow = k93_ml_now_us();
+        if (_connectStartUs > 0u && ffNow >= _connectStartUs) {
+            firstFrameMs = (double)(ffNow - _connectStartUs) / 1000.0;
+        }
+    }
     pthread_mutex_unlock(&_stateLock);
+
+    if (emitFirstFrame) {
+        [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_FIRST_FRAME
+                                               protocol:K93_DESK_PROTO_MOONLIGHT
+                                             durationMs:firstFrameMs
+                                                success:YES
+                                                 detail:@"h264_udp"];
+    }
 
     if (decoder != nil) {
         uint64_t t0 = k93_ml_now_us();
@@ -588,9 +709,14 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
         if (decoded) {
             _framesDecoded++;
             if (t1 >= t0) {
-                _lastDecodeMs = (float)(t1 - t0) / 1000.0f;
+                float decMs = (float)(t1 - t0) / 1000.0f;
+                _lastDecodeMs = (_lastDecodeMs <= 0.0f)
+                    ? decMs
+                    : (_lastDecodeMs * 0.75f + decMs * 0.25f);
             }
         } else if (session != NULL) {
+            [[K93DeskTelemetry sharedTelemetry] recordKeyframeRequestForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                                          reason:@"decode_error"];
             (void)k93_ml_session_request_idr(session);
         }
     }
@@ -651,6 +777,11 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     _cachedStats = stats;
     pthread_mutex_unlock(&_statsLock);
 
+    [[K93DeskTelemetry sharedTelemetry] recordPerfFromStats:&stats
+                                                   uploadMs:0.0f
+                                              still444Tiles:0u
+                                                      force:NO];
+
     id<K93DeskBackendDelegate> del = self.delegate;
     if (del && [del respondsToSelector:@selector(deskBackend:didUpdateStats:)]) {
         [del deskBackend:self didUpdateStats:&stats];
@@ -703,9 +834,12 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
                            cfg.endpoint.host, (unsigned)cfg.endpoint.http_port]];
 
     K93MoonlightServerInfo info;
+    uint64_t tInfo0 = k93_ml_now_us();
     errno = 0;
     int rc = k93_ml_session_query_serverinfo(session, &info);
     int savedErrno = errno;
+    uint64_t tInfo1 = k93_ml_now_us();
+    double infoMs = (tInfo1 >= tInfo0) ? ((double)(tInfo1 - tInfo0) / 1000.0) : 0.0;
     if ([self isStopRequested]) {
         k93_ml_session_destroy(session);
         return;
@@ -732,9 +866,33 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
             msg = [NSString stringWithFormat:@"Moonlight host %s:%u refused connection or is unreachable",
                    cfg.endpoint.host, (unsigned)cfg.endpoint.http_port];
         }
+        [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_HANDSHAKE
+                                               protocol:K93_DESK_PROTO_MOONLIGHT
+                                             durationMs:infoMs
+                                                success:NO
+                                                 detail:msg];
+        [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                         errorCode:ecode
+                                                           osErrno:savedErrno
+                                                             stage:@"serverinfo"
+                                                      serverReason:nil
+                                                           message:msg];
         [self reportErrorCode:ecode message:msg];
         k93_ml_session_destroy(session);
         return;
+    }
+
+    [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_HANDSHAKE
+                                           protocol:K93_DESK_PROTO_MOONLIGHT
+                                         durationMs:infoMs
+                                            success:YES
+                                             detail:(info.pair_status ? @"serverinfo_paired" : @"serverinfo_unpaired")];
+    if (info.pair_status) {
+        [[K93DeskTelemetry sharedTelemetry] recordAuthNegotiatedForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                                     method:@"GameStream_Paired_TLS"
+                                                               securityCode:2
+                                                                  tlsActive:cfg.endpoint.tls_enabled ? YES : NO
+                                                                     detail:nil];
     }
 
     pthread_mutex_lock(&_stateLock);
@@ -745,48 +903,111 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
 
     /* 2. PIN Pairing if host is not yet paired */
     while (!info.pair_status && ![self isStopRequested]) {
-        [self transitionState:K93_DESK_STATE_PAIRING
-                      message:@"Host requires 4-digit pairing PIN"];
-
-        char pin_buf[K93_ML_PIN_LEN + 1u];
-        memset(pin_buf, 0, sizeof(pin_buf));
-        if (![self waitForPairingPIN:pin_buf]) {
-            k93_ml_backend_secure_zero(pin_buf, sizeof(pin_buf));
-            k93_ml_session_destroy(session);
-            return;
-        }
-        errno = 0;
-        rc = k93_ml_session_pair_with_pin(session, pin_buf);
-        savedErrno = errno;
-        k93_ml_backend_secure_zero(pin_buf, sizeof(pin_buf));
-        if ([self isStopRequested]) {
-            k93_ml_session_destroy(session);
-            return;
-        }
-        if (rc == K93_ML_OK) {
-            info.pair_status = true;
+        @autoreleasepool {
+            BOOL hadPreloadedPIN = NO;
             pthread_mutex_lock(&_stateLock);
-            _isHostPaired = YES;
+            hadPreloadedPIN = _hasPendingPIN;
             pthread_mutex_unlock(&_stateLock);
-            break;
+
+            NSString *pairMsg = @"Host requires 4-digit Moonlight pairing PIN";
+            [self transitionState:K93_DESK_STATE_PAIRING message:pairMsg];
+            if (!hadPreloadedPIN) {
+                /* Notify UI to present 4-digit PIN prompt; SessionManager keeps PAIRING backend alive. */
+                id<K93DeskBackendDelegate> del = self.delegate;
+                if (del && [del respondsToSelector:@selector(deskBackend:didEncounterError:)]) {
+                    [del deskBackend:self
+                   didEncounterError:[self errorWithCode:K93DeskErrorPairingRequired
+                                                 message:pairMsg]];
+                }
+            }
+
+            char pin_buf[K93_ML_PIN_LEN + 1u];
+            memset(pin_buf, 0, sizeof(pin_buf));
+            if (![self waitForPairingPIN:pin_buf]) {
+                k93_ml_backend_secure_zero(pin_buf, sizeof(pin_buf));
+                k93_ml_session_destroy(session);
+                return;
+            }
+            uint64_t tPair0 = k93_ml_now_us();
+            errno = 0;
+            rc = k93_ml_session_pair_with_pin(session, pin_buf);
+            savedErrno = errno;
+            uint64_t tPair1 = k93_ml_now_us();
+            double pairMs = (tPair1 >= tPair0) ? ((double)(tPair1 - tPair0) / 1000.0) : 0.0;
+            k93_ml_backend_secure_zero(pin_buf, sizeof(pin_buf));
+            if ([self isStopRequested]) {
+                k93_ml_session_destroy(session);
+                return;
+            }
+            if (rc == K93_ML_OK) {
+                info.pair_status = true;
+                pthread_mutex_lock(&_stateLock);
+                _isHostPaired = YES;
+                pthread_mutex_unlock(&_stateLock);
+                [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_PAIRING
+                                                       protocol:K93_DESK_PROTO_MOONLIGHT
+                                                     durationMs:pairMs
+                                                        success:YES
+                                                         detail:@"pin_paired"];
+                [[K93DeskTelemetry sharedTelemetry] recordAuthNegotiatedForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                                             method:@"GameStream_PIN_Paired"
+                                                                       securityCode:1
+                                                                          tlsActive:cfg.endpoint.tls_enabled ? YES : NO
+                                                                             detail:nil];
+                break;
+            }
+            if (rc == K93_ML_ERR_AUTH_PAIRING) {
+                /* Keep PAIRING session alive so canvas immediately re-prompts without tearing down
+                 * or letting SessionManager clobber K93DeskErrorPairingRequired with ConnectionFailed. */
+                NSString *rejectMsg = @"Pairing PIN rejected by host. Enter the 4-digit PIN shown on host.";
+                [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_PAIRING
+                                                       protocol:K93_DESK_PROTO_MOONLIGHT
+                                                     durationMs:pairMs
+                                                        success:NO
+                                                         detail:@"pin_rejected"];
+                [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                                 errorCode:K93DeskErrorPairingRequired
+                                                                   osErrno:savedErrno
+                                                                     stage:@"pairing"
+                                                              serverReason:@"PIN rejected"
+                                                                   message:rejectMsg];
+                id<K93DeskBackendDelegate> del = self.delegate;
+                if (del && [del respondsToSelector:@selector(deskBackend:didEncounterError:)]) {
+                    [del deskBackend:self
+                   didEncounterError:[self errorWithCode:K93DeskErrorPairingRequired
+                                                 message:rejectMsg]];
+                }
+                continue;
+            }
+            K93DeskErrorCode pcode = K93DeskErrorPairingRequired;
+            NSString *pmsg = @"Pairing PIN rejected by host. Enter the 4-digit PIN shown on host.";
+            if (rc == K93_ML_ERR_TIMEOUT) {
+                pcode = K93DeskErrorTimeout;
+                pmsg = @"Moonlight pairing timed out.";
+            } else if (rc == K93_ML_ERR_TLS) {
+                pcode = K93DeskErrorTLSFailed;
+                pmsg = @"Moonlight pairing TLS certificate verification failed.";
+            } else if (rc == K93_ML_ERR_NETWORK) {
+                pcode = K93DeskErrorConnectionFailed;
+                pmsg = (savedErrno != 0 && savedErrno != EINPROGRESS)
+                    ? [NSString stringWithFormat:@"Moonlight pairing network error: %s", strerror(savedErrno)]
+                    : @"Moonlight pairing network connection lost.";
+            }
+            [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_PAIRING
+                                                   protocol:K93_DESK_PROTO_MOONLIGHT
+                                                 durationMs:pairMs
+                                                    success:NO
+                                                     detail:pmsg];
+            [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                             errorCode:pcode
+                                                               osErrno:savedErrno
+                                                                 stage:@"pairing"
+                                                          serverReason:pmsg
+                                                               message:pmsg];
+            [self reportErrorCode:pcode message:pmsg];
+            k93_ml_session_destroy(session);
+            return;
         }
-        K93DeskErrorCode pcode = K93DeskErrorAuthFailed;
-        NSString *pmsg = @"Pairing PIN rejected by host.";
-        if (rc == K93_ML_ERR_TIMEOUT) {
-            pcode = K93DeskErrorTimeout;
-            pmsg = @"Moonlight pairing timed out.";
-        } else if (rc == K93_ML_ERR_TLS) {
-            pcode = K93DeskErrorTLSFailed;
-            pmsg = @"Moonlight pairing TLS certificate verification failed.";
-        } else if (rc == K93_ML_ERR_NETWORK) {
-            pcode = K93DeskErrorConnectionFailed;
-            pmsg = (savedErrno != 0 && savedErrno != EINPROGRESS)
-                ? [NSString stringWithFormat:@"Moonlight pairing network error: %s", strerror(savedErrno)]
-                : @"Moonlight pairing network connection lost.";
-        }
-        [self reportErrorCode:pcode message:pmsg];
-        k93_ml_session_destroy(session);
-        return;
     }
 
     /* 3. Fetch /applist to pick Desktop / Virtual Display app ID */
@@ -817,9 +1038,12 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     }
 
     /* 4. Launch / Resume + RTSP H.264 8-bit SDR negotiation + UDP media open */
+    uint64_t tStart0 = k93_ml_now_us();
     errno = 0;
     rc = k93_ml_session_start_stream(session, target_app_id, cfg.endpoint.tls_enabled);
     savedErrno = errno;
+    uint64_t tStart1 = k93_ml_now_us();
+    double startMs = (tStart1 >= tStart0) ? ((double)(tStart1 - tStart0) / 1000.0) : 0.0;
     if ([self isStopRequested]) {
         k93_ml_session_destroy(session);
         return;
@@ -849,15 +1073,33 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
                    coreReason ? coreReason : @"Moonlight stream network error",
                    strerror(savedErrno)];
         }
+        [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_STREAM_INIT
+                                               protocol:K93_DESK_PROTO_MOONLIGHT
+                                             durationMs:startMs
+                                                success:NO
+                                                 detail:msg];
+        [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                         errorCode:ecode
+                                                           osErrno:savedErrno
+                                                             stage:@"rtsp_start"
+                                                      serverReason:coreReason
+                                                           message:msg];
         [self reportErrorCode:ecode message:msg];
         k93_ml_session_destroy(session);
         return;
     }
 
+    [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_STREAM_INIT
+                                           protocol:K93_DESK_PROTO_MOONLIGHT
+                                         durationMs:startMs
+                                            success:YES
+                                             detail:(cfg.endpoint.is_wired_usb ? @"wired_usb_h264" : @"lan_h264")];
+
     [self transitionState:K93_DESK_STATE_STREAMING
                   message:cfg.endpoint.is_wired_usb
                               ? @"Streaming H.264 (Wired USB 127.0.0.1)"
                               : @"Streaming H.264 8-bit SDR"];
+    (void)k93_ml_session_send_heartbeat(session);
     [self publishStatsFromSession:session force:YES];
 
     /* 5. Real-time UDP media & input poll loop */
@@ -872,50 +1114,68 @@ static void k93MLOnTermination(uint32_t reason_code, void *ctx) {
     cbs.user_ctx = &bridge;
 
     while (![self isStopRequested]) {
-        /* Drain pending UI input events without holding lock across socket I/O */
-        for (;;) {
-            K93DeskInputEvent ev;
-            BOOL haveEvent = NO;
+        @autoreleasepool {
+            /* Flush any aged 60 Hz coalesced pointer move before draining outbound queue */
+            uint64_t nowInputUs = k93_ml_now_us();
             pthread_mutex_lock(&_inputLock);
-            if (_inputCount > 0u) {
-                ev = _inputQueue[_inputHead];
-                _inputHead = (_inputHead + 1u) % K93_ML_BACKEND_INPUT_QUEUE_CAP;
-                _inputCount--;
-                haveEvent = YES;
+            if (_hasPendingPointer &&
+                (_lastPointerEnqUs == 0u || nowInputUs < _lastPointerEnqUs ||
+                 (nowInputUs - _lastPointerEnqUs) >= K93_ML_BACKEND_PTR_COALESCE_US)) {
+                [self flushPendingPointerLocked:nowInputUs];
             }
             pthread_mutex_unlock(&_inputLock);
-            if (!haveEvent) {
+
+            /* Drain pending UI input events without holding lock across socket I/O */
+            for (;;) {
+                K93DeskInputEvent ev;
+                BOOL haveEvent = NO;
+                pthread_mutex_lock(&_inputLock);
+                if (_inputCount > 0u) {
+                    ev = _inputQueue[_inputHead];
+                    _inputHead = (_inputHead + 1u) % K93_ML_BACKEND_INPUT_QUEUE_CAP;
+                    _inputCount--;
+                    haveEvent = YES;
+                }
+                pthread_mutex_unlock(&_inputLock);
+                if (!haveEvent) {
+                    break;
+                }
+                (void)k93_ml_session_send_input(session, &ev);
+            }
+
+            if (__sync_lock_test_and_set(&_resetDepacketizerRequested, 0) != 0) {
+                k93_ml_session_reset_depacketizer(session);
+                (void)k93_ml_session_request_idr(session);
+            }
+            if (__sync_lock_test_and_set(&_keyframeRequested, 0) != 0) {
+                (void)k93_ml_session_request_idr(session);
+            }
+
+            errno = 0;
+            int prc = k93_ml_session_poll(session, K93_ML_BACKEND_POLL_TIMEOUT_MS, &cbs);
+            int pollErrno = errno;
+            if (prc == K93_ML_ERR_CLOSED) {
+                if (![self isStopRequested] && [self connectionState] != K93_DESK_STATE_DISCONNECTED) {
+                    [self transitionState:K93_DESK_STATE_DISCONNECTED
+                                  message:@"Remote Moonlight host closed stream"];
+                }
                 break;
             }
-            (void)k93_ml_session_send_input(session, &ev);
-        }
-
-        if (__sync_lock_test_and_set(&_resetDepacketizerRequested, 0) != 0) {
-            k93_ml_session_reset_depacketizer(session);
-            (void)k93_ml_session_request_idr(session);
-        }
-        if (__sync_lock_test_and_set(&_keyframeRequested, 0) != 0) {
-            (void)k93_ml_session_request_idr(session);
-        }
-
-        errno = 0;
-        int prc = k93_ml_session_poll(session, K93_ML_BACKEND_POLL_TIMEOUT_MS, &cbs);
-        int pollErrno = errno;
-        if (prc == K93_ML_ERR_CLOSED) {
-            if (![self isStopRequested] && [self connectionState] != K93_DESK_STATE_DISCONNECTED) {
-                [self transitionState:K93_DESK_STATE_DISCONNECTED
-                              message:@"Remote Moonlight host closed stream"];
+            if (prc != K93_ML_OK && prc != K93_ML_ERR_TIMEOUT) {
+                NSString *pollMsg = (pollErrno != 0 && pollErrno != EINPROGRESS)
+                    ? [NSString stringWithFormat:@"Moonlight UDP transport error: %s", strerror(pollErrno)]
+                    : @"Moonlight UDP transport error.";
+                [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:K93_DESK_PROTO_MOONLIGHT
+                                                                 errorCode:K93DeskErrorConnectionFailed
+                                                                   osErrno:pollErrno
+                                                                     stage:@"udp_stream"
+                                                              serverReason:nil
+                                                                   message:pollMsg];
+                [self reportErrorCode:K93DeskErrorConnectionFailed message:pollMsg];
+                break;
             }
-            break;
+            [self publishStatsFromSession:session force:NO];
         }
-        if (prc != K93_ML_OK && prc != K93_ML_ERR_TIMEOUT) {
-            NSString *pollMsg = (pollErrno != 0 && pollErrno != EINPROGRESS)
-                ? [NSString stringWithFormat:@"Moonlight UDP transport error: %s", strerror(pollErrno)]
-                : @"Moonlight UDP transport error.";
-            [self reportErrorCode:K93DeskErrorConnectionFailed message:pollMsg];
-            break;
-        }
-        [self publishStatsFromSession:session force:NO];
     }
 
     k93_ml_session_stop(session);

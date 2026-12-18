@@ -696,10 +696,90 @@ static void test_rdp_loopback_roundtrip(void) {
                 "mock RDP server verified handshake + input + DISP resize");
 }
 
+static void test_rdp_starttls_and_wait_readable_hardening(void) {
+    /* Profile -> RDP config preserves TLS/NLA semantics */
+    K93DeskHostProfile prof;
+    k93_desk_host_profile_init_preset(&prof, K93_DESK_PRESET_WINDOWS_RDP);
+    snprintf(prof.address, sizeof(prof.address), "192.0.2.40");
+    snprintf(prof.username, sizeof(prof.username), "admin");
+
+    K93RDPClientConfig cfg;
+    k93_rdp_client_config_from_profile(&cfg, &prof);
+    TEST_ASSERT(cfg.tls_enabled == true && cfg.allow_nla == true && cfg.port == K93_DESK_PORT_RDP,
+                "Windows RDP profile enables STARTTLS + NLA when username present");
+
+    prof.username[0] = '\0';
+    k93_rdp_client_config_from_profile(&cfg, &prof);
+    TEST_ASSERT(cfg.tls_enabled == true && cfg.allow_nla == false,
+                "Windows RDP profile disables NLA when username empty");
+
+    /* Anti-downgrade validation rejects plaintext or multi-bit protocol selections */
+    K93RDPX224Confirm cnf;
+    memset(&cnf, 0, sizeof(cnf));
+    cnf.has_neg_rsp = true;
+    cnf.selected_protocol = K93_RDP_SEC_PROTOCOL_RDP;
+    TEST_ASSERT(k93_rdp_validate_selected_protocol(
+                    K93_RDP_SEC_PROTOCOL_SSL | K93_RDP_SEC_PROTOCOL_HYBRID, &cnf) == K93_RDP_ERR_TLS,
+                "anti-downgrade rejects RDP plaintext when SSL|HYBRID requested");
+    cnf.selected_protocol = K93_RDP_SEC_PROTOCOL_SSL | K93_RDP_SEC_PROTOCOL_HYBRID;
+    TEST_ASSERT(k93_rdp_validate_selected_protocol(
+                    K93_RDP_SEC_PROTOCOL_SSL | K93_RDP_SEC_PROTOCOL_HYBRID, &cnf) == K93_RDP_ERR_TLS,
+                "anti-downgrade rejects multi-bit selected_protocol");
+    cnf.selected_protocol = K93_RDP_SEC_PROTOCOL_HYBRID;
+    TEST_ASSERT(k93_rdp_validate_selected_protocol(
+                    K93_RDP_SEC_PROTOCOL_SSL | K93_RDP_SEC_PROTOCOL_HYBRID, &cnf) == K93_RDP_OK,
+                "anti-downgrade accepts valid HYBRID selection");
+
+    /* Fail-closed STARTTLS when Mbed TLS unavailable (host C99 HAVE_MBEDTLS=0) */
+    if (!k93_tls_is_available()) {
+        int sv[2] = { -1, -1 };
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "create socketpair for RDP TLS fail-closed");
+        if (sv[0] >= 0) {
+            K93TLSStream *st = NULL;
+            TEST_ASSERT(k93_stream_attach_fd(sv[0], true, 1000u, &st) == K93_STREAM_OK && st != NULL,
+                        "attach socketpair fd to K93TLSStream");
+            K93RDPClientConfig tcfg;
+            k93_rdp_client_config_init(&tcfg);
+            snprintf(tcfg.host, sizeof(tcfg.host), "127.0.0.1");
+            tcfg.port = 3389u;
+            tcfg.tls_enabled = true;
+            K93RDPClient *cli = k93_rdp_client_create(&tcfg, NULL);
+            TEST_ASSERT(cli != NULL, "create RDP client for fail-closed TLS check");
+            int rc = k93_rdp_client_connect_stream(cli, st);
+            TEST_ASSERT(rc == K93_RDP_ERR_TLS && !k93_rdp_client_is_tls_active(cli),
+                        "RDP connect_stream fails closed when TLS requested without Mbed TLS");
+            k93_rdp_client_destroy(cli);
+            close(sv[1]);
+        }
+    }
+
+    /* k93_stream_wait_readable() idle timeout & immediate readiness on socketpair */
+    int sp[2] = { -1, -1 };
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0, "create socketpair for wait_readable");
+    if (sp[0] >= 0) {
+        K93TLSStream *st = NULL;
+        TEST_ASSERT(k93_stream_attach_fd(sp[0], true, 1000u, &st) == K93_STREAM_OK && st != NULL,
+                    "attach wait_readable stream");
+        TEST_ASSERT(k93_stream_wait_readable(st, 10) == 0,
+                    "k93_stream_wait_readable times out cleanly when idle");
+        uint8_t byte = 0x42u;
+        TEST_ASSERT(write(sp[1], &byte, 1u) == 1, "write 1 byte to peer");
+        TEST_ASSERT(k93_stream_wait_readable(st, 500) == 1,
+                    "k93_stream_wait_readable wakes immediately when byte ready");
+        uint8_t rb = 0u;
+        TEST_ASSERT(k93_stream_read(st, &rb, 1u) == 1 && rb == 0x42u, "read 1 byte exact");
+        close(sp[1]);
+        TEST_ASSERT(k93_stream_wait_readable(st, 500) == 1 && k93_stream_read(st, &rb, 1u) == 0,
+                    "k93_stream_wait_readable reports EOF without stall");
+        k93_stream_close(st);
+    }
+}
+
 int main(void) {
     test_crypto_overflow_and_ntlm_credssp();
     test_tpkt_x224_mcs_rdpgfx_and_rle();
     test_rdp_loopback_roundtrip();
+    test_rdp_starttls_and_wait_readable_hardening();
 
     printf("test_rdp: passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

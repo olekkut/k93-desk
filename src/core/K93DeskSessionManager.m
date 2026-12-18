@@ -1,5 +1,6 @@
 #import "core/K93DeskSessionManager.h"
 #import "core/K93DeskHostStore.h"
+#import "core/K93DeskTelemetry.h"
 #import <K93ApplianceKit.h>
 
 #import "backends/moonlight/K93MoonlightBackend.h"
@@ -54,10 +55,12 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     K93DeskHostProfile _lastAttemptedProfile;
     BOOL _usingVNCCompanion;
     K93DeskHostProfile _primaryProfile;
+    NSInteger _lastErrorCode;
     NSString *_lastErrorMessage;
     NSString *_statusMessage;
     NSMutableArray<NSString *> *_connectionLog;
     uint64_t _stateCallbackSeq;
+    BOOL _telemetrySessionActive;
     NSUInteger _totalSwitchesPerformed;
     NSUInteger _totalTeardownsPerformed;
 
@@ -96,6 +99,7 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
         _hasActiveProfile = NO;
         _hasLastAttemptedProfile = NO;
         _usingVNCCompanion = NO;
+        _lastErrorCode = 0;
         _lastErrorMessage = nil;
         _statusMessage = nil;
         _connectionLog = [[NSMutableArray alloc] initWithCapacity:kK93DeskMaxConnectionLogEntries];
@@ -132,10 +136,49 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
 
 #pragma mark - Connection Log (20-entry Ring Buffer, Zero Secrets)
 
+- (NSString *)scrubSecret:(const char *)secret
+                 fromText:(NSString *)text
+               activePort:(uint16_t)port {
+    if (!secret || secret[0] == '\0' || text.length == 0) {
+        return text;
+    }
+    size_t slen = strlen(secret);
+    if (slen < 3u) {
+        return text;
+    }
+    /* Avoid falsely redacting a numeric port string when secret happens to match port digits. */
+    if (port > 0u) {
+        char portBuf[16];
+        (void)snprintf(portBuf, sizeof(portBuf), "%u", (unsigned)port);
+        if (strcmp(secret, portBuf) == 0) {
+            return text;
+        }
+    }
+    NSString *secretStr = [NSString stringWithUTF8String:secret];
+    if (secretStr.length == 0) {
+        return text;
+    }
+    if ([text rangeOfString:secretStr].location == NSNotFound) {
+        return text;
+    }
+    return [text stringByReplacingOccurrencesOfString:secretStr withString:@"[REDACTED]"];
+}
+
 - (void)appendConnectionLogLocked:(NSString *)entry {
     if (entry.length == 0) {
         return;
     }
+    NSString *safeEntry = entry;
+    uint16_t activePort = _hasActiveProfile ? k93_desk_effective_host_port(&_activeProfile) : 0u;
+    uint16_t lastPort = _hasLastAttemptedProfile ? k93_desk_effective_host_port(&_lastAttemptedProfile) : 0u;
+    if (_hasActiveProfile) {
+        safeEntry = [self scrubSecret:_activeProfile.credential_key fromText:safeEntry activePort:activePort];
+    }
+    if (_hasLastAttemptedProfile) {
+        safeEntry = [self scrubSecret:_lastAttemptedProfile.credential_key fromText:safeEntry activePort:lastPort];
+    }
+    safeEntry = [self scrubSecret:_primaryProfile.credential_key fromText:safeEntry activePort:activePort];
+
     struct timeval tv;
     memset(&tv, 0, sizeof(tv));
     (void)gettimeofday(&tv, NULL);
@@ -145,7 +188,7 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     (void)localtime_r(&sec, &tmv);
 
     NSString *line = [NSString stringWithFormat:@"[%02d:%02d:%02d] %@",
-                      tmv.tm_hour, tmv.tm_min, tmv.tm_sec, entry];
+                      tmv.tm_hour, tmv.tm_min, tmv.tm_sec, safeEntry];
     [_connectionLog addObject:line];
     while (_connectionLog.count > kK93DeskMaxConnectionLogEntries) {
         [_connectionLog removeObjectAtIndex:0];
@@ -289,6 +332,13 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     return st;
 }
 
+- (NSInteger)lastErrorCode {
+    [_lock lock];
+    NSInteger code = _lastErrorCode;
+    [_lock unlock];
+    return code;
+}
+
 - (nullable NSString *)lastErrorMessage {
     [_lock lock];
     NSString *msg = [_lastErrorMessage copy];
@@ -312,6 +362,7 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
 
 - (void)clearLastError {
     [_lock lock];
+    _lastErrorCode = 0;
     _lastErrorMessage = nil;
     if (_activeBackend == nil) {
         _statusMessage = nil;
@@ -445,6 +496,7 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     K93H264Decoder *decoder = nil;
     K93AudioEngine *audio = nil;
 
+    BOOL endTelemetry = NO;
     [_lock lock];
     prior = _activeBackend;
     priorProto = _activeProtocol;
@@ -457,6 +509,10 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     decoder = _videoDecoder;
     audio = _audioEngine;
     if (prior != nil) {
+        if (_telemetrySessionActive) {
+            _telemetrySessionActive = NO;
+            endTelemetry = YES;
+        }
         _totalTeardownsPerformed++;
         if (_lastErrorMessage == nil) {
             _statusMessage = @"Disconnected";
@@ -469,6 +525,14 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     if (prior == nil) {
         [_transitionLock unlock];
         return NO;
+    }
+
+    if (endTelemetry) {
+        K93DeskSessionStats finalStats = [prior currentStats];
+        (void)[[K93DeskTelemetry sharedTelemetry] endSessionForProtocol:priorProto
+                                                                 reason:@"user_disconnect"
+                                                              errorCode:0
+                                                             finalStats:&finalStats];
     }
 
     @autoreleasepool {
@@ -572,9 +636,16 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
 
     char reason[128];
     if (k93_desk_host_profile_validate(&sanitized, reason, sizeof(reason)) != 0) {
+        NSString *reasonStr = [NSString stringWithUTF8String:reason] ?: @"Invalid host profile";
+        [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:sanitized.protocol
+                                                         errorCode:K93DeskErrorInvalidProfile
+                                                           osErrno:0
+                                                             stage:@"validate"
+                                                      serverReason:nil
+                                                           message:reasonStr];
         if (error) {
             *error = [self makeErrorWithCode:K93DeskErrorInvalidProfile
-                                     message:[NSString stringWithUTF8String:reason]];
+                                     message:reasonStr];
         }
         k93_desk_session_secure_zero(&sanitized, sizeof(sanitized));
         [_transitionLock unlock];
@@ -585,6 +656,12 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
         NSString *msg = [NSString stringWithFormat:
             @"Protocol %s is disabled in K93PluginRegistry. Enable it in the Protocols tab to connect.",
             k93_desk_protocol_name(sanitized.protocol)];
+        [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:sanitized.protocol
+                                                         errorCode:K93DeskErrorProtocolDisabled
+                                                           osErrno:0
+                                                             stage:@"policy"
+                                                      serverReason:nil
+                                                           message:msg];
         if (error) {
             *error = [self makeErrorWithCode:K93DeskErrorProtocolDisabled message:msg];
         }
@@ -595,6 +672,7 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
 
     /* Clear prior error and record attempted profile for Retry / Edit Host. */
     [_lock lock];
+    _lastErrorCode = 0;
     _lastErrorMessage = nil;
     if (!preservePrimary) {
         k93_desk_session_secure_zero(&_lastAttemptedProfile, sizeof(_lastAttemptedProfile));
@@ -644,6 +722,7 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     _activeBackend = nextBackend;
     _activeProtocol = sanitized.protocol;
     _connectionState = K93_DESK_STATE_CONNECTING;
+    _lastErrorCode = 0;
     _lastErrorMessage = nil;
     _statusMessage = initMsg;
     k93_desk_session_secure_zero(&_activeProfile, sizeof(_activeProfile));
@@ -664,12 +743,16 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     if (hadPrior) {
         _totalSwitchesPerformed++;
     }
+    _telemetrySessionActive = YES;
     seqBefore = _stateCallbackSeq;
     [self appendConnectionLogLocked:[NSString stringWithFormat:@"%s %@ (%s)",
                                      k93_desk_protocol_name(sanitized.protocol),
                                      initMsg,
                                      k93_desk_preset_name(sanitized.preset)]];
     [_lock unlock];
+
+    /* Emit sanitized session profile summary (zero credentials) before backend connect. */
+    [[K93DeskTelemetry sharedTelemetry] beginSessionWithProfile:&sanitized];
 
     nextBackend.delegate = self;
     [nextBackend attachVideoDecoder:decoder
@@ -688,13 +771,36 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
         NSString *errMsg = (finalErr.localizedDescription.length > 0)
                                ? [finalErr.localizedDescription copy]
                                : @"Connection failed";
+        BOOL endTelemetry = NO;
         [_lock lock];
+        _lastErrorCode = finalErr.code;
         _lastErrorMessage = errMsg;
         _statusMessage = errMsg;
         _connectionState = K93_DESK_STATE_ERROR;
+        if (_telemetrySessionActive) {
+            _telemetrySessionActive = NO;
+            endTelemetry = YES;
+        }
         [self appendConnectionLogLocked:[NSString stringWithFormat:@"%s error: %@",
                                          k93_desk_protocol_name(requestedProto), errMsg]];
         [_lock unlock];
+
+        int errErrno = [finalErr.userInfo[K93DeskErrorUserInfoErrnoKey] isKindOfClass:[NSNumber class]]
+            ? [finalErr.userInfo[K93DeskErrorUserInfoErrnoKey] intValue] : 0;
+        NSString *errStage = [finalErr.userInfo[K93DeskErrorUserInfoStageKey] isKindOfClass:[NSString class]]
+            ? finalErr.userInfo[K93DeskErrorUserInfoStageKey] : @"connect_start";
+        [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:requestedProto
+                                                         errorCode:finalErr.code
+                                                           osErrno:errErrno
+                                                             stage:errStage
+                                                      serverReason:nil
+                                                           message:errMsg];
+        if (endTelemetry) {
+            (void)[[K93DeskTelemetry sharedTelemetry] endSessionForProtocol:requestedProto
+                                                                     reason:errMsg
+                                                                  errorCode:finalErr.code
+                                                                 finalStats:NULL];
+        }
 
         id<K93DeskSessionManagerDelegate> del = self.delegate;
         if (del && [del respondsToSelector:@selector(sessionManager:didChangeState:protocol:message:)]) {
@@ -732,11 +838,13 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter] postNotificationName:K93DeskSessionDidSwitchBackendNotification
-                                                            object:self
-                                                          userInfo:@{
-                                                              K93DeskSessionProtocolKey: @(switchedProto)
-                                                          }];
+        @autoreleasepool {
+            [[NSNotificationCenter defaultCenter] postNotificationName:K93DeskSessionDidSwitchBackendNotification
+                                                                object:self
+                                                              userInfo:@{
+                                                                  K93DeskSessionProtocolKey: @(switchedProto)
+                                                              }];
+        }
     });
     return YES;
 }
@@ -750,6 +858,7 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     [self teardownActiveBackendTriggeringMemoryTrim:YES];
     [_lock lock];
     if (_activeBackend == nil && _lastErrorMessage == nil) {
+        _lastErrorCode = 0;
         k93_desk_session_secure_zero(&_lastAttemptedProfile, sizeof(_lastAttemptedProfile));
         _hasLastAttemptedProfile = NO;
     }
@@ -774,8 +883,11 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
 - (void)requestKeyframe {
     [_lock lock];
     id<K93DeskBackend> backend = _activeBackend;
+    K93DeskProtocolKind proto = _activeProtocol;
     [_lock unlock];
     if (backend) {
+        [[K93DeskTelemetry sharedTelemetry] recordKeyframeRequestForProtocol:proto
+                                                                      reason:@"session_manager"];
         [backend requestKeyframe];
     }
 }
@@ -875,18 +987,43 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
 }
 
 - (BOOL)submitPairingPIN:(NSString *)pin error:(NSError * _Nullable * _Nullable)error {
+    if (pin.length > 0) {
+        [[K93DeskTelemetry sharedTelemetry] registerEphemeralSecret:pin];
+    }
     [_lock lock];
     id<K93DeskBackend> backend = _activeBackend;
+    BOOL hasLast = _hasLastAttemptedProfile;
+    K93DeskHostProfile lastProf = _lastAttemptedProfile;
     [_lock unlock];
     if (!backend) {
+        if (hasLast && lastProf.protocol == K93_DESK_PROTO_MOONLIGHT && pin.length > 0) {
+            const char *pinUtf8 = [pin UTF8String];
+            if (pinUtf8 && pinUtf8[0] != '\0') {
+                snprintf(lastProf.credential_key, sizeof(lastProf.credential_key), "%s", pinUtf8);
+                BOOL ok = [self connectToHost:&lastProf error:error];
+                k93_desk_session_secure_zero(&lastProf, sizeof(lastProf));
+                return ok;
+            }
+        }
+        k93_desk_session_secure_zero(&lastProf, sizeof(lastProf));
         if (error) {
             *error = [self makeErrorWithCode:K93DeskErrorNotConnected
                                      message:@"No active session for pairing PIN."];
         }
         return NO;
     }
+    k93_desk_session_secure_zero(&lastProf, sizeof(lastProf));
     if ([backend respondsToSelector:@selector(submitPairingPIN:error:)]) {
-        return [backend submitPairingPIN:pin error:error];
+        BOOL ok = [backend submitPairingPIN:pin error:error];
+        if (ok) {
+            [_lock lock];
+            if (_lastErrorCode == K93DeskErrorPairingRequired) {
+                _lastErrorCode = 0;
+                _lastErrorMessage = nil;
+            }
+            [_lock unlock];
+        }
+        return ok;
     }
     if (error) {
         *error = [self makeErrorWithCode:K93DeskErrorUnsupportedProtocol
@@ -922,9 +1059,15 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     return idle;
 }
 
+- (nullable NSDictionary<NSString *, id> *)lastSessionPostmortem {
+    return [[K93DeskTelemetry sharedTelemetry] lastPostmortemSummary];
+}
+
 #pragma mark - Memory Coordinator Pressure Hook
 
 - (void)handleMemoryCoordinatorTier:(K93MemoryTier)tier {
+    [[K93DeskTelemetry sharedTelemetry] recordMemoryWarningTier:(NSInteger)tier
+                                                          rssMB:[K93DeskTelemetry currentRSSMB]];
     [_lock lock];
     id<K93DeskBackend> backend = _activeBackend;
     K93H264Decoder *decoder = _videoDecoder;
@@ -950,9 +1093,11 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
         info[K93DeskSessionMessageKey] = message;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter] postNotificationName:K93DeskSessionDidChangeStateNotification
-                                                            object:self
-                                                          userInfo:info];
+        @autoreleasepool {
+            [[NSNotificationCenter defaultCenter] postNotificationName:K93DeskSessionDidChangeStateNotification
+                                                                object:self
+                                                              userInfo:info];
+        }
     });
 }
 
@@ -981,11 +1126,13 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
         errMsg = @"Connection failed";
     }
 
+    NSError *emitErr = error ? error : [self makeErrorWithCode:K93DeskErrorConnectionFailed message:errMsg];
     K93DeskProtocolKind proto = K93_DESK_PROTO_BEAM;
     K93H264Decoder *decoder = nil;
     K93AudioEngine *audio = nil;
     uint64_t errSeq = 0u;
 
+    BOOL endTelemetry = NO;
     [_lock lock];
     if (backend != _activeBackend) {
         [_lock unlock];
@@ -995,11 +1142,16 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     errSeq = _stateCallbackSeq;
     proto = _activeProtocol;
     _connectionState = K93_DESK_STATE_ERROR;
+    _lastErrorCode = emitErr.code;
     _lastErrorMessage = errMsg;
     _statusMessage = errMsg;
     _activeBackend = nil;
     _hasActiveProfile = NO;
     _usingVNCCompanion = NO;
+    if (_telemetrySessionActive) {
+        _telemetrySessionActive = NO;
+        endTelemetry = YES;
+    }
     k93_desk_session_secure_zero(&_activeProfile, sizeof(_activeProfile));
     k93_desk_session_secure_zero(&_primaryProfile, sizeof(_primaryProfile));
     decoder = _videoDecoder;
@@ -1013,13 +1165,20 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     backend.delegate = nil;
     [backend attachVideoDecoder:nil framebufferRenderer:nil audioEngine:nil];
 
+    if (endTelemetry) {
+        K93DeskSessionStats finalStats = [backend currentStats];
+        (void)[[K93DeskTelemetry sharedTelemetry] endSessionForProtocol:proto
+                                                                 reason:errMsg
+                                                              errorCode:emitErr.code
+                                                             finalStats:&finalStats];
+    }
+
     /* 1. Emit ERROR state immediately so UI/observers see CONNECTING -> ERROR. */
     id<K93DeskSessionManagerDelegate> del = self.delegate;
     if (del && [del respondsToSelector:@selector(sessionManager:didChangeState:protocol:message:)]) {
         [del sessionManager:self didChangeState:K93_DESK_STATE_ERROR protocol:proto message:errMsg];
     }
     if (del && [del respondsToSelector:@selector(sessionManager:didEncounterError:)]) {
-        NSError *emitErr = error ? error : [self makeErrorWithCode:K93DeskErrorConnectionFailed message:errMsg];
         [del sessionManager:self didEncounterError:emitErr];
     }
     [self postStateNotification:K93_DESK_STATE_ERROR protocol:proto message:errMsg];
@@ -1071,6 +1230,7 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
         K93H264Decoder *decoder = nil;
         K93AudioEngine *audio = nil;
 
+        BOOL endTelemetry = NO;
         [_lock lock];
         if (backend != _activeBackend) {
             [_lock unlock];
@@ -1083,6 +1243,10 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
         _activeBackend = nil;
         _hasActiveProfile = NO;
         _usingVNCCompanion = NO;
+        if (_telemetrySessionActive) {
+            _telemetrySessionActive = NO;
+            endTelemetry = YES;
+        }
         k93_desk_session_secure_zero(&_activeProfile, sizeof(_activeProfile));
         k93_desk_session_secure_zero(&_primaryProfile, sizeof(_primaryProfile));
         decoder = _videoDecoder;
@@ -1094,6 +1258,14 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
 
         backend.delegate = nil;
         [backend attachVideoDecoder:nil framebufferRenderer:nil audioEngine:nil];
+
+        if (endTelemetry) {
+            K93DeskSessionStats finalStats = [backend currentStats];
+            (void)[[K93DeskTelemetry sharedTelemetry] endSessionForProtocol:proto
+                                                                     reason:discMsg
+                                                                  errorCode:0
+                                                                 finalStats:&finalStats];
+        }
 
         id<K93DeskSessionManagerDelegate> del = self.delegate;
         if (del && [del respondsToSelector:@selector(sessionManager:didChangeState:protocol:message:)]) {
@@ -1119,6 +1291,7 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
     _connectionState = state;
     _statusMessage = statusCopy;
     if (state == K93_DESK_STATE_STREAMING) {
+        _lastErrorCode = 0;
         _lastErrorMessage = nil;
     }
     proto = _activeProtocol;
@@ -1127,6 +1300,10 @@ static void k93_desk_session_secure_zero(void *ptr, size_t len) {
                                      k93_desk_state_name(state),
                                      statusCopy]];
     [_lock unlock];
+
+    [[K93DeskTelemetry sharedTelemetry] recordStateChange:state
+                                                 protocol:proto
+                                                  message:statusCopy];
 
     id<K93DeskSessionManagerDelegate> del = self.delegate;
     if (del && [del respondsToSelector:@selector(sessionManager:didChangeState:protocol:message:)]) {
@@ -1173,6 +1350,10 @@ didReceiveDirtyRect:(const K93DeskDirtyRect *)rect {
     if (!stats || ![self isCurrentBackend:backend]) {
         return;
     }
+    [[K93DeskTelemetry sharedTelemetry] recordPerfFromStats:stats
+                                                   uploadMs:stats->upload_ms
+                                              still444Tiles:stats->still444_tiles
+                                                      force:NO];
     id<K93DeskSessionManagerDelegate> del = self.delegate;
     if (del && [del respondsToSelector:@selector(sessionManager:didUpdateStats:)]) {
         [del sessionManager:self didUpdateStats:stats];
@@ -1180,12 +1361,14 @@ didReceiveDirtyRect:(const K93DeskDirtyRect *)rect {
     K93DeskProtocolKind proto = stats->protocol;
     K93DeskConnectionState st = stats->state;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter] postNotificationName:K93DeskSessionDidUpdateStatsNotification
-                                                            object:self
-                                                          userInfo:@{
-                                                              K93DeskSessionProtocolKey: @(proto),
-                                                              K93DeskSessionStateKey: @(st)
-                                                          }];
+        @autoreleasepool {
+            [[NSNotificationCenter defaultCenter] postNotificationName:K93DeskSessionDidUpdateStatsNotification
+                                                                object:self
+                                                              userInfo:@{
+                                                                  K93DeskSessionProtocolKey: @(proto),
+                                                                  K93DeskSessionStateKey: @(st)
+                                                              }];
+        }
     });
 }
 
@@ -1205,6 +1388,35 @@ didReceiveClipboardText:(NSString *)text {
     if (!backend || !error) {
         return;
     }
+
+    /* Non-fatal pairing prompt while backend stays alive in PAIRING state awaiting submitPairingPIN:. */
+    if (error.code == K93DeskErrorPairingRequired) {
+        BOOL keepAliveForPairing = NO;
+        K93DeskProtocolKind proto = K93_DESK_PROTO_MOONLIGHT;
+        NSString *errMsg = (error.localizedDescription.length > 0)
+                               ? [error.localizedDescription copy]
+                               : @"Host requires 4-digit pairing PIN.";
+        [_lock lock];
+        if (backend == _activeBackend && _connectionState == K93_DESK_STATE_PAIRING) {
+            keepAliveForPairing = YES;
+            proto = _activeProtocol;
+            _lastErrorCode = error.code;
+            _lastErrorMessage = errMsg;
+            _statusMessage = errMsg;
+            [self appendConnectionLogLocked:[NSString stringWithFormat:@"%s pairing required: %@",
+                                             k93_desk_protocol_name(proto), errMsg]];
+        }
+        [_lock unlock];
+
+        if (keepAliveForPairing) {
+            id<K93DeskSessionManagerDelegate> del = self.delegate;
+            if (del && [del respondsToSelector:@selector(sessionManager:didEncounterError:)]) {
+                [del sessionManager:self didEncounterError:error];
+            }
+            return;
+        }
+    }
+
     [self handleFatalFailureFromBackend:backend
                                 message:error.localizedDescription
                                   error:error];

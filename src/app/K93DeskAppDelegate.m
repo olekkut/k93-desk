@@ -3,6 +3,7 @@
 #import "ui/K93DeskShellViewController.h"
 #import "ui/K93DeskCanvasViewController.h"
 #import "core/K93DeskSessionManager.h"
+#import "core/K93DeskTelemetry.h"
 #import <K93ApplianceKit.h>
 #include <stdlib.h>
 
@@ -30,10 +31,11 @@ static NSString * _Nullable k93_desk_cli_value_for_flag(NSArray<NSString *> *arg
     (void)application;
     (void)launchOptions;
 
-    /* Initialize Jetsam memory coordinator & kiosk telemetry before UI allocation */
+    /* Initialize Jetsam memory coordinator, deep telemetry flight recorder & kiosk telemetry before UI allocation */
     K93MemoryCoordinator *mc = [K93MemoryCoordinator sharedCoordinator];
     mc.rssBudgetBytes = 28u * 1024u * 1024u;
     [mc startObserving];
+    (void)[K93DeskTelemetry sharedTelemetry];
     [[K93KioskController sharedController] startBatteryMonitoring];
 
     [[K93DeskSessionManager sharedManager] registerDefaultProtocolPlugins];
@@ -73,6 +75,7 @@ static NSString * _Nullable k93_desk_cli_value_for_flag(NSArray<NSString *> *arg
 - (void)applicationWillResignActive:(UIApplication *)application {
     (void)application;
     [self.shellController.canvasVC pauseRenderingForBackground];
+    [[K93DeskTelemetry sharedTelemetry] flush];
 }
 
 - (void)applicationDidEnterBackground:(UIApplication *)application {
@@ -82,6 +85,7 @@ static NSString * _Nullable k93_desk_cli_value_for_flag(NSArray<NSString *> *arg
     if (!mc.isObserving) {
         [mc notifyDidEnterBackground];
     }
+    [[K93DeskTelemetry sharedTelemetry] flush];
 }
 
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {
@@ -95,6 +99,8 @@ static NSString * _Nullable k93_desk_cli_value_for_flag(NSArray<NSString *> *arg
 - (void)applicationWillTerminate:(UIApplication *)application {
     (void)application;
     [[K93DeskSessionManager sharedManager] disconnectActiveSession];
+    [[K93DeskTelemetry sharedTelemetry] stopLANServer];
+    [[K93DeskTelemetry sharedTelemetry] flush];
 }
 
 @end

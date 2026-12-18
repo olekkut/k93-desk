@@ -130,6 +130,28 @@ static void test_endpoint_identity_and_crypto(void) {
     TEST_ASSERT(k93_ml_encode_desk_input_event(&abs_ev, abs_pkt, sizeof(abs_pkt), &abs_len) == K93_ML_OK &&
                 abs_len >= 12u,
                 "pointer abs safely clamps desktop dimensions > INT16_MAX");
+
+    /* Tailscale IPv4 (100.x.y.z) & MagicDNS (.ts.net) endpoint resolution */
+    K93DeskHostProfile ts_prof;
+    k93_desk_host_profile_init_preset(&ts_prof, K93_DESK_PRESET_VIBEPOLLO);
+    snprintf(ts_prof.address, sizeof(ts_prof.address), "100.64.0.20");
+    K93MoonlightEndpoint ts_ep;
+    TEST_ASSERT(k93_ml_resolve_endpoint(&ts_prof, &ts_ep) == K93_ML_OK &&
+                !ts_ep.is_wired_usb && strcmp(ts_ep.host, "100.64.0.20") == 0,
+                "Moonlight resolves Tailscale 100.64.0.20 endpoint");
+
+    snprintf(ts_prof.address, sizeof(ts_prof.address), "gaming.example.ts.net");
+    TEST_ASSERT(k93_ml_resolve_endpoint(&ts_prof, &ts_ep) == K93_ML_OK &&
+                strcmp(ts_ep.host, "gaming.example.ts.net") == 0,
+                "Moonlight resolves Tailscale .ts.net MagicDNS endpoint");
+
+    /* Unpaired serverinfo (PairStatus=0) cleanly reports pair_status==false for pairing prompt */
+    const char *unpaired_xml =
+        "<root status_code=\"200\"><hostname>NEW-HOST</hostname><PairStatus>0</PairStatus></root>";
+    K93MoonlightServerInfo unpaired_si;
+    TEST_ASSERT(k93_ml_parse_serverinfo_xml(unpaired_xml, strlen(unpaired_xml), &unpaired_si) == K93_ML_OK &&
+                unpaired_si.pair_status == false,
+                "Moonlight detects unpaired host (PairStatus=0) for PIN pairing prompt");
 }
 
 static void test_xml_and_rtsp_parsers(void) {

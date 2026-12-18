@@ -1,8 +1,8 @@
 Package: org.olekkut.k93desk
 Name: K93Desk
-Version: 1.1.0
+Version: 1.3.0
 Architecture: iphoneos-arm
-Description: Universal multi-protocol remote desktop and wireless monitor appliance for iPad 2 (iOS 8.4.1 / armv7) supporting Moonlight, RDP AVC420, VNC 4:4:4 + macOS ARD Type 30, RustDesk, and K93Beam over K93ApplianceKit.
+Description: Universal multi-protocol remote desktop and wireless monitor appliance for iPad 2 (iOS 8.4.1 / armv7) supporting Moonlight, RDP AVC420 + STARTTLS, VNC 4:4:4 + macOS ARD Type 30 + VeNCrypt STARTTLS, RustDesk, and K93Beam with Bonjour LAN auto-discovery, K93SecretStore credential vault, and deep postmortem telemetry over K93ApplianceKit v2.0.0.
 Maintainer: olekkut <74899889+olekkut@users.noreply.github.com>
 Author: olekkut <74899889+olekkut@users.noreply.github.com>
 Section: Networking

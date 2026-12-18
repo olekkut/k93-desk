@@ -21,8 +21,34 @@ typedef NS_ENUM(NSInteger, K93DeskErrorCode) {
     K93DeskErrorProtocolViolation   = 1007,
     K93DeskErrorNotConnected        = 1008,
     K93DeskErrorOutOfMemory         = 1009,
-    K93DeskErrorTimeout             = 1010
+    K93DeskErrorTimeout             = 1010,
+    K93DeskErrorCredentialsRequired = 1011,
+    K93DeskErrorPairingRequired     = 1012,
+    K93DeskErrorTLSMismatch         = 1013,
+    K93DeskErrorStartTLSFailed      = 1014
 };
+
+/*
+ * Standard NSError userInfo keys for structured postmortem telemetry and
+ * actionable UI recovery (macros avoid extra linker symbols in test targets).
+ */
+#define K93DeskErrorUserInfoStageKey             @"K93DeskErrorStage"
+#define K93DeskErrorUserInfoErrnoKey             @"K93DeskErrorErrno"
+#define K93DeskErrorUserInfoTLSCodeKey           @"K93DeskErrorTLSCode"
+#define K93DeskErrorUserInfoSuggestDisableTLSKey @"K93DeskErrorSuggestDisableTLS"
+#define K93DeskErrorUserInfoDetailKey            @"K93DeskErrorDetail"
+
+static inline __attribute__((unused)) BOOL K93DeskErrorIsTLSMismatch(NSError * _Nullable error) {
+    if (!error) {
+        return NO;
+    }
+    if ([error.domain isEqualToString:K93DeskErrorDomain] &&
+        error.code == K93DeskErrorTLSMismatch) {
+        return YES;
+    }
+    id flag = error.userInfo[K93DeskErrorUserInfoSuggestDisableTLSKey];
+    return ([flag isKindOfClass:[NSNumber class]] && [(NSNumber *)flag boolValue]);
+}
 
 /*
  * Delegate callbacks invoked by a K93DeskBackend implementation.

@@ -1,6 +1,6 @@
 /*
  * K93BeamBackend.h
- * K93Desk v1.0.0 - K93Beam Ultra-Lean Wireless Monitor Backend (ObjC ARC)
+ * K93Desk v1.3.0 - K93Beam Ultra-Lean Wireless Monitor Backend (ObjC ARC)
  *
  * Conforms to id<K93DeskBackend>. Seamlessly switches between Apple A5
  * hardware H.264 decode (K93H264Decoder) during motion and lossless Zlib

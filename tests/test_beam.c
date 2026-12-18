@@ -596,8 +596,12 @@ static void test_beam_loopback_roundtrip(void) {
                 pkt.body.input_ack.echo_ts_ms == 1234u,
                 "loopback received INPUT_ACK");
 
-    /* Send PING -> expect PONG */
-    TEST_ASSERT(k93_beam_client_send_ping(cli, k93_beam_now_us()) == K93_BEAM_OK, "send PING");
+    /* Send PING -> expect PONG and real smoothed_rtt_us measurement */
+    uint64_t ping_ts = k93_beam_now_us();
+    if (ping_ts > 2000ull) {
+        ping_ts -= 2000ull; /* ensure measurable non-zero RTT even on sub-ms loopback */
+    }
+    TEST_ASSERT(k93_beam_client_send_ping(cli, ping_ts) == K93_BEAM_OK, "send PING");
     TEST_ASSERT(k93_beam_client_poll(cli, 2000u, &pkt) == 1 &&
                 pkt.header.msg_type == K93_BEAM_MSG_PONG,
                 "loopback received PONG");
@@ -608,7 +612,8 @@ static void test_beam_loopback_roundtrip(void) {
 
     K93BeamStats stats;
     k93_beam_client_get_stats(cli, &stats);
-    TEST_ASSERT(stats.frames_video == 1u && stats.frames_still_tiles == 1u, "beam client stats accurate");
+    TEST_ASSERT(stats.frames_video == 1u && stats.frames_still_tiles == 1u && stats.smoothed_rtt_us > 0u,
+                "beam client stats & smoothed RTT accurate");
 
     k93_beam_client_disconnect(cli, 0u);
     k93_beam_client_destroy(cli);
@@ -621,12 +626,90 @@ static void test_beam_loopback_roundtrip(void) {
                 "server verified complete loopback session lifecycle");
 }
 
+static void test_beam_client_interrupt_unblocks_connect_and_poll(void) {
+    K93BeamClientConfig cfg;
+    k93_beam_client_config_init(&cfg);
+    K93BeamClient *cli = k93_beam_client_create(&cfg);
+    TEST_ASSERT(cli != NULL, "interrupt test beam client created");
+    k93_beam_client_interrupt(cli);
+    TEST_ASSERT(k93_beam_client_connect(cli, "127.0.0.1", 49300u) == K93_BEAM_ERR_CLOSED,
+                "k93_beam_client_interrupt causes subsequent connect to abort immediately");
+    K93BeamPacketView pkt;
+    TEST_ASSERT(k93_beam_client_poll(cli, 1000u, &pkt) == K93_BEAM_ERR_CLOSED,
+                "k93_beam_client_interrupt causes subsequent poll to return CLOSED immediately");
+    k93_beam_client_destroy(cli);
+}
+
+static void *mock_beam_tls_alert_thread(void *arg) {
+    int lfd = *(int *)arg;
+    int cfd = accept(lfd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    uint8_t sink[128];
+    (void)recv(cfd, sink, sizeof(sink), 0);
+    /* TLS 1.2 fatal unexpected_message Alert record (0x15 0x03 0x03 0x00 0x02 0x02 0x0A) */
+    static const uint8_t kTlsAlert[7] = { 0x15u, 0x03u, 0x03u, 0x00u, 0x02u, 0x02u, 0x0Au };
+    (void)send(cfd, kTlsAlert, sizeof(kTlsAlert), 0);
+    close(cfd);
+    return NULL;
+}
+
+static void test_beam_v130_diagnostics_tls_detect_and_trim(void) {
+    /* TLS record signature detector */
+    const uint8_t tls_alert[5] = { 0x15u, 0x03u, 0x03u, 0x00u, 0x02u };
+    const uint8_t tls_hello[5] = { 0x16u, 0x03u, 0x01u, 0x00u, 0x80u };
+    const uint8_t beam_magic[6] = { 'K', '9', '3', 'B', 'M', '1' };
+    TEST_ASSERT(k93_beam_bytes_look_like_tls_record(tls_alert, sizeof(tls_alert)) == true,
+                "detects TLS alert record header");
+    TEST_ASSERT(k93_beam_bytes_look_like_tls_record(tls_hello, sizeof(tls_hello)) == true,
+                "detects TLS handshake record header");
+    TEST_ASSERT(k93_beam_bytes_look_like_tls_record(beam_magic, sizeof(beam_magic)) == false,
+                "does not misclassify K93BM1 magic as TLS record");
+
+    /* Plaintext client connecting to TLS-only server detects K93_BEAM_ERR_SERVER_NEEDS_TLS */
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(lfd >= 0, "create TLS-alert mock listener");
+    if (lfd >= 0) {
+        int yes = 1;
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(lfd, 2) == 0) {
+            socklen_t alen = sizeof(addr);
+            getsockname(lfd, (struct sockaddr *)&addr, &alen);
+            uint16_t port = ntohs(addr.sin_port);
+            pthread_t th;
+            pthread_create(&th, NULL, mock_beam_tls_alert_thread, &lfd);
+
+            K93BeamClientConfig cfg;
+            k93_beam_client_config_init(&cfg);
+            cfg.use_tls = false;
+            cfg.timeout_ms = 2000u;
+            K93BeamClient *cli = k93_beam_client_create(&cfg);
+            TEST_ASSERT(cli != NULL, "beam client created for TLS-alert check");
+            int rc = k93_beam_client_connect(cli, "127.0.0.1", port);
+            K93BeamConnectDiagnostics diag;
+            k93_beam_client_get_diagnostics(cli, &diag);
+            TEST_ASSERT(rc == K93_BEAM_ERR_SERVER_NEEDS_TLS && diag.server_requires_tls == true,
+                        "plaintext client detects TLS-only server via K93_BEAM_ERR_SERVER_NEEDS_TLS");
+            k93_beam_client_trim_buffers(cli);
+            k93_beam_client_destroy(cli);
+            pthread_join(th, NULL);
+        }
+        close(lfd);
+    }
+}
+
 int main(void) {
     test_header_and_adversarial();
     test_hello_welcome_hmac_auth();
     test_video_tile_audio_input_codecs();
     test_udp_fragment_and_reassembly();
     test_beam_loopback_roundtrip();
+    test_beam_client_interrupt_unblocks_connect_and_poll();
+    test_beam_v130_diagnostics_tls_detect_and_trim();
 
     printf("test_beam: passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

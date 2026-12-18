@@ -591,9 +591,27 @@ void k93_desk_host_store_clear(K93DeskHostStore *store) {
         return;
     }
     k93_desk_secure_zero(store->hosts, sizeof(store->hosts));
+    k93_desk_secure_zero(store->preserved_secret_ids, sizeof(store->preserved_secret_ids));
     store->host_count = 0u;
     store->next_id_seq = 1u;
 }
+
+typedef struct K93DeskDemoSeedSpec {
+    K93DeskHostPreset preset;
+    const char       *name;
+    const char       *address;
+    uint16_t          vnc_companion;
+    bool              favorite;
+} K93DeskDemoSeedSpec;
+
+static const K93DeskDemoSeedSpec kK93DeskDemoSeeds[] = {
+    { K93_DESK_PRESET_K93BEAM_LAN,          "Workstation K93Beam",  "192.0.2.10", 0u,    true  },
+    { K93_DESK_PRESET_VIBEPOLLO,            "Gaming Rig Vibepollo", "192.0.2.20", 5900u, true  },
+    { K93_DESK_PRESET_WINDOWS_RDP,          "Windows 11 Desktop",   "192.0.2.30", 0u,    false },
+    { K93_DESK_PRESET_WAYVNC,               "Linux Wayland 4:4:4",  "192.0.2.40", 0u,    false },
+    { K93_DESK_PRESET_SUBNETDESK,           "RustDesk LAN Peer",    "192.0.2.50", 0u,    false },
+    { K93_DESK_PRESET_FOUNDATION_SUNSHINE,  "USB Wired iPad Desk",  "127.0.0.1",  5900u, false }
+};
 
 int k93_desk_host_store_seed_defaults(K93DeskHostStore *store) {
     if (!store) {
@@ -603,33 +621,72 @@ int k93_desk_host_store_seed_defaults(K93DeskHostStore *store) {
         return 0;
     }
 
-    static const struct {
-        K93DeskHostPreset preset;
-        const char       *name;
-        const char       *address;
-        uint16_t          vnc_companion;
-        bool              favorite;
-    } seeds[] = {
-        { K93_DESK_PRESET_K93BEAM_LAN,          "Workstation K93Beam",  "192.0.2.10", 0u,    true  },
-        { K93_DESK_PRESET_VIBEPOLLO,            "Gaming Rig Vibepollo", "192.0.2.20", 5900u, true  },
-        { K93_DESK_PRESET_WINDOWS_RDP,          "Windows 11 Desktop",   "192.0.2.30", 0u,    false },
-        { K93_DESK_PRESET_WAYVNC,               "Linux Wayland 4:4:4",  "192.0.2.40", 0u,    false },
-        { K93_DESK_PRESET_SUBNETDESK,           "RustDesk LAN Peer",    "192.0.2.50", 0u,    false },
-        { K93_DESK_PRESET_FOUNDATION_SUNSHINE,  "USB Wired iPad Desk",  "127.0.0.1",  5900u, false }
-    };
-
-    for (size_t i = 0u; i < sizeof(seeds) / sizeof(seeds[0]); i++) {
+    for (size_t i = 0u; i < sizeof(kK93DeskDemoSeeds) / sizeof(kK93DeskDemoSeeds[0]); i++) {
         K93DeskHostProfile p;
-        k93_desk_host_profile_init_preset(&p, seeds[i].preset);
-        k93_desk_copy_str(p.name, sizeof(p.name), seeds[i].name);
-        k93_desk_copy_str(p.address, sizeof(p.address), seeds[i].address);
-        p.vnc_companion_port = seeds[i].vnc_companion;
-        p.is_favorite = seeds[i].favorite;
+        k93_desk_host_profile_init_preset(&p, kK93DeskDemoSeeds[i].preset);
+        k93_desk_copy_str(p.name, sizeof(p.name), kK93DeskDemoSeeds[i].name);
+        k93_desk_copy_str(p.address, sizeof(p.address), kK93DeskDemoSeeds[i].address);
+        p.vnc_companion_port = kK93DeskDemoSeeds[i].vnc_companion;
+        p.is_favorite = kK93DeskDemoSeeds[i].favorite;
         if (k93_desk_host_store_upsert(store, &p, NULL, 0u) != 0) {
             return -1;
         }
     }
     return 0;
+}
+
+bool k93_desk_host_profile_is_demo(const K93DeskHostProfile *profile) {
+    if (!profile) {
+        return false;
+    }
+    /* Never treat a host with saved credentials, username, or a successful past session as demo. */
+    if (profile->credential_key[0] != '\0' ||
+        profile->username[0] != '\0' ||
+        profile->last_connected_ts != 0) {
+        return false;
+    }
+    for (size_t i = 0u; i < sizeof(kK93DeskDemoSeeds) / sizeof(kK93DeskDemoSeeds[0]); i++) {
+        const K93DeskDemoSeedSpec *seed = &kK93DeskDemoSeeds[i];
+        if (profile->preset == seed->preset &&
+            strcmp(profile->name, seed->name) == 0 &&
+            strcmp(profile->address, seed->address) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t k93_desk_host_store_clear_demo_hosts(K93DeskHostStore *store) {
+    if (!store || store->host_count == 0u) {
+        return 0u;
+    }
+    if (store->host_count > K93_DESK_MAX_HOSTS) {
+        store->host_count = K93_DESK_MAX_HOSTS;
+    }
+    size_t write_idx = 0u;
+    size_t removed = 0u;
+    for (size_t read_idx = 0u; read_idx < store->host_count; read_idx++) {
+        if (store->preserved_secret_ids[read_idx][0] == '\0' &&
+            k93_desk_host_profile_is_demo(&store->hosts[read_idx])) {
+            removed++;
+            continue;
+        }
+        if (write_idx != read_idx) {
+            store->hosts[write_idx] = store->hosts[read_idx];
+            memcpy(store->preserved_secret_ids[write_idx],
+                   store->preserved_secret_ids[read_idx],
+                   K93_DESK_HOST_ID_MAX);
+        }
+        write_idx++;
+    }
+    if (removed > 0u) {
+        k93_desk_secure_zero(&store->hosts[write_idx],
+                             (store->host_count - write_idx) * sizeof(K93DeskHostProfile));
+        k93_desk_secure_zero(&store->preserved_secret_ids[write_idx],
+                             (store->host_count - write_idx) * K93_DESK_HOST_ID_MAX);
+        store->host_count = write_idx;
+    }
+    return removed;
 }
 
 const K93DeskHostProfile *k93_desk_host_store_find(const K93DeskHostStore *store,
@@ -643,6 +700,57 @@ const K93DeskHostProfile *k93_desk_host_store_find(const K93DeskHostStore *store
         }
     }
     return NULL;
+}
+
+static bool k93_desk_streq_ci(const char *a, const char *b) {
+    if (!a || !b) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (k93_desk_ascii_lower((unsigned char)*a) != k93_desk_ascii_lower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+int k93_desk_host_store_find_by_endpoint(const K93DeskHostStore *store,
+                                         K93DeskProtocolKind protocol,
+                                         const char *address,
+                                         uint16_t port,
+                                         char *out_id,
+                                         size_t out_id_cap) {
+    if (out_id && out_id_cap > 0u) {
+        out_id[0] = '\0';
+    }
+    if (!store || !address || address[0] == '\0') {
+        return -1;
+    }
+    char clean_addr[K93_DESK_HOST_ADDR_MAX];
+    uint16_t parsed_port = port;
+    if (k93_desk_sanitize_host_endpoint(address, clean_addr, sizeof(clean_addr), &parsed_port) != 0) {
+        return -1;
+    }
+    for (size_t i = 0u; i < store->host_count; i++) {
+        const K93DeskHostProfile *h = &store->hosts[i];
+        if (h->protocol != protocol) {
+            continue;
+        }
+        const char *eff_addr = k93_desk_effective_host_address(h);
+        if (!k93_desk_streq_ci(eff_addr, clean_addr)) {
+            continue;
+        }
+        if (parsed_port != 0u && k93_desk_effective_host_port(h) != parsed_port) {
+            continue;
+        }
+        if (out_id && out_id_cap > 0u) {
+            k93_desk_copy_str(out_id, out_id_cap, h->id);
+        }
+        return 0;
+    }
+    return -1;
 }
 
 int k93_desk_host_store_get(const K93DeskHostStore *store,
@@ -686,6 +794,9 @@ int k93_desk_host_store_upsert(K93DeskHostStore *store,
         for (size_t i = 0u; i < store->host_count; i++) {
             if (strcmp(store->hosts[i].id, copy.id) == 0) {
                 store->hosts[i] = copy;
+                if (copy.credential_key[0] != '\0') {
+                    store->preserved_secret_ids[i][0] = '\0';
+                }
                 if (out_id && out_id_cap > 0u) {
                     k93_desk_copy_str(out_id, out_id_cap, copy.id);
                 }
@@ -719,6 +830,7 @@ int k93_desk_host_store_upsert(K93DeskHostStore *store,
         }
     }
 
+    store->preserved_secret_ids[store->host_count][0] = '\0';
     store->hosts[store->host_count++] = copy;
     if (out_id && out_id_cap > 0u) {
         k93_desk_copy_str(out_id, out_id_cap, copy.id);
@@ -738,9 +850,13 @@ int k93_desk_host_store_remove(K93DeskHostStore *store, const char *id) {
                 memmove(&store->hosts[i],
                         &store->hosts[i + 1u],
                         tail * sizeof(K93DeskHostProfile));
+                memmove(&store->preserved_secret_ids[i],
+                        &store->preserved_secret_ids[i + 1u],
+                        tail * K93_DESK_HOST_ID_MAX);
             }
             store->host_count--;
             k93_desk_secure_zero(&store->hosts[store->host_count], sizeof(K93DeskHostProfile));
+            k93_desk_secure_zero(&store->preserved_secret_ids[store->host_count], K93_DESK_HOST_ID_MAX);
             return 0;
         }
     }
@@ -760,6 +876,64 @@ int k93_desk_host_store_mark_connected(K93DeskHostStore *store,
         }
     }
     return -1;
+}
+
+/* =========================================================================
+ * Secret-Reference Helpers (Pure C99)
+ * ========================================================================= */
+
+bool k93_desk_credential_is_secret_ref(const char *cred) {
+    static const size_t kPrefixLen = sizeof(K93_DESK_SECRET_REF_PREFIX) - 1u;
+    if (!cred) {
+        return false;
+    }
+    if (strncmp(cred, K93_DESK_SECRET_REF_PREFIX, kPrefixLen) != 0) {
+        return false;
+    }
+    const char *id = cred + kPrefixLen;
+    if (strncmp(id, K93_DESK_SECRET_REF_PREFIX, kPrefixLen) == 0) {
+        return false;
+    }
+    return k93_desk_str_is_valid_host_token(id);
+}
+
+int k93_desk_secret_ref_format(const char *secret_id, char *out_ref, size_t out_cap) {
+    static const size_t kPrefixLen = sizeof(K93_DESK_SECRET_REF_PREFIX) - 1u;
+    if (!out_ref || out_cap == 0u) {
+        return -1;
+    }
+    out_ref[0] = '\0';
+    if (!k93_desk_str_is_valid_host_token(secret_id) ||
+        strncmp(secret_id, K93_DESK_SECRET_REF_PREFIX, kPrefixLen) == 0) {
+        return -1;
+    }
+    size_t id_len = strlen(secret_id);
+    if (kPrefixLen + id_len >= out_cap) {
+        return -1;
+    }
+    memcpy(out_ref, K93_DESK_SECRET_REF_PREFIX, kPrefixLen);
+    memcpy(out_ref + kPrefixLen, secret_id, id_len);
+    out_ref[kPrefixLen + id_len] = '\0';
+    return 0;
+}
+
+int k93_desk_secret_ref_extract_id(const char *cred, char *out_id, size_t out_cap) {
+    static const size_t kPrefixLen = sizeof(K93_DESK_SECRET_REF_PREFIX) - 1u;
+    if (!out_id || out_cap == 0u) {
+        return -1;
+    }
+    out_id[0] = '\0';
+    if (!k93_desk_credential_is_secret_ref(cred)) {
+        return -1;
+    }
+    const char *id = cred + kPrefixLen;
+    size_t id_len = strlen(id);
+    if (id_len == 0u || id_len >= out_cap) {
+        return -1;
+    }
+    memcpy(out_id, id, id_len);
+    out_id[id_len] = '\0';
+    return 0;
 }
 
 /* =========================================================================
@@ -791,7 +965,17 @@ static bool k93_desk_serialize_host(yyjson_mut_doc *doc,
     ok = ok && yyjson_mut_obj_add_str(doc, obj, "mac_address", h->mac_address);
     ok = ok && yyjson_mut_obj_add_str(doc, obj, "username", h->username);
     ok = ok && yyjson_mut_obj_add_str(doc, obj, "domain", h->domain);
-    ok = ok && yyjson_mut_obj_add_str(doc, obj, "credential_key", h->credential_key);
+    if (k93_desk_credential_is_secret_ref(h->credential_key)) {
+        char sec_id[K93_DESK_HOST_ID_MAX];
+        if (k93_desk_secret_ref_extract_id(h->credential_key, sec_id, sizeof(sec_id)) == 0) {
+            ok = ok && yyjson_mut_obj_add_str(doc, obj, "credential_key", "");
+            ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "credential_secret_id", sec_id);
+        } else {
+            ok = ok && yyjson_mut_obj_add_str(doc, obj, "credential_key", "");
+        }
+    } else {
+        ok = ok && yyjson_mut_obj_add_str(doc, obj, "credential_key", h->credential_key);
+    }
     ok = ok && yyjson_mut_obj_add_str(doc, obj, "relay_host", h->relay_host);
     ok = ok && yyjson_mut_obj_add_uint(doc, obj, "relay_port", (uint64_t)h->relay_port);
     ok = ok && yyjson_mut_obj_add_str(doc, obj, "cert_fingerprint_sha256", h->cert_fingerprint_sha256);
@@ -1017,7 +1201,15 @@ int k93_desk_host_store_from_json(K93DeskHostStore *store,
             k93_desk_copy_str(p.mac_address, sizeof(p.mac_address), k93_json_get_str(item, "mac_address", ""));
             k93_desk_copy_str(p.username, sizeof(p.username), k93_json_get_str(item, "username", ""));
             k93_desk_copy_str(p.domain, sizeof(p.domain), k93_json_get_str(item, "domain", ""));
-            k93_desk_copy_str(p.credential_key, sizeof(p.credential_key), k93_json_get_str(item, "credential_key", ""));
+            const char *raw_cred = k93_json_get_str(item, "credential_key", "");
+            const char *sec_id = k93_json_get_str(item, "credential_secret_id", "");
+            if (raw_cred && raw_cred[0] != '\0') {
+                k93_desk_copy_str(p.credential_key, sizeof(p.credential_key), raw_cred);
+            } else if (sec_id && sec_id[0] != '\0') {
+                (void)k93_desk_secret_ref_format(sec_id, p.credential_key, sizeof(p.credential_key));
+            } else {
+                p.credential_key[0] = '\0';
+            }
             k93_desk_copy_str(p.relay_host, sizeof(p.relay_host), k93_json_get_str(item, "relay_host", ""));
             p.relay_port = k93_desk_clamp_u16(
                 k93_json_get_i64(item, "relay_port", (int64_t)p.relay_port),
@@ -1132,4 +1324,169 @@ int k93_desk_host_store_load_file(K93DeskHostStore *store, const char *path) {
     k93_desk_secure_zero(buf, file_size);
     free(buf);
     return rc;
+}
+
+int k93_desk_host_store_save_file_with_secrets(const K93DeskHostStore *store,
+                                               const char *path,
+                                               const K93DeskSecretCallbacks *cb) {
+    if (!store || !path || path[0] == '\0' || store->host_count > K93_DESK_MAX_HOSTS) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!cb || !cb->store_secret) {
+        return k93_desk_host_store_save_file(store, path);
+    }
+
+    K93DeskHostStore *scrubbed = (K93DeskHostStore *)calloc(1u, sizeof(K93DeskHostStore));
+    if (!scrubbed) {
+        errno = ENOMEM;
+        return -1;
+    }
+    *scrubbed = *store;
+
+    for (size_t i = 0u; i < scrubbed->host_count; i++) {
+        K93DeskHostProfile *h = &scrubbed->hosts[i];
+        if (h->id[0] == '\0') {
+            k93_desk_secure_zero(scrubbed, sizeof(*scrubbed));
+            free(scrubbed);
+            errno = EINVAL;
+            return -1;
+        }
+        if (h->credential_key[0] != '\0') {
+            if (!k93_desk_credential_is_secret_ref(h->credential_key)) {
+                if (cb->store_secret(cb->ctx, h->id, h->credential_key) != 0) {
+                    int saved_errno = errno ? errno : EIO;
+                    k93_desk_secure_zero(scrubbed, sizeof(*scrubbed));
+                    free(scrubbed);
+                    errno = saved_errno;
+                    return -1;
+                }
+                k93_desk_secure_zero(h->credential_key, sizeof(h->credential_key));
+                if (k93_desk_secret_ref_format(h->id, h->credential_key, sizeof(h->credential_key)) != 0) {
+                    k93_desk_secure_zero(scrubbed, sizeof(*scrubbed));
+                    free(scrubbed);
+                    errno = EINVAL;
+                    return -1;
+                }
+            }
+        } else if (scrubbed->preserved_secret_ids[i][0] != '\0') {
+            /* Preserve unresolved secret ref across saves when load_secret failed transiently. */
+            if (k93_desk_secret_ref_format(scrubbed->preserved_secret_ids[i],
+                                           h->credential_key,
+                                           sizeof(h->credential_key)) != 0) {
+                k93_desk_secure_zero(scrubbed, sizeof(*scrubbed));
+                free(scrubbed);
+                errno = EINVAL;
+                return -1;
+            }
+        } else if (cb->delete_secret != NULL) {
+            (void)cb->delete_secret(cb->ctx, h->id);
+        }
+    }
+
+    int rc = k93_desk_host_store_save_file(scrubbed, path);
+    int saved_errno = errno;
+    k93_desk_secure_zero(scrubbed, sizeof(*scrubbed));
+    free(scrubbed);
+    errno = saved_errno;
+    return rc;
+}
+
+int k93_desk_host_store_load_file_with_secrets(K93DeskHostStore *store,
+                                               const char *path,
+                                               const K93DeskSecretCallbacks *cb,
+                                               size_t *out_migrated_count) {
+    if (out_migrated_count) {
+        *out_migrated_count = 0u;
+    }
+    int rc = k93_desk_host_store_load_file(store, path);
+    if (rc != 0 || !cb) {
+        return rc;
+    }
+
+    size_t count = store->host_count;
+    if (count > K93_DESK_MAX_HOSTS) {
+        count = K93_DESK_MAX_HOSTS;
+    }
+
+    bool scrub_mask[K93_DESK_MAX_HOSTS];
+    memset(scrub_mask, 0, sizeof(scrub_mask));
+    char (*ref_ids)[K93_DESK_HOST_ID_MAX] =
+        (char (*)[K93_DESK_HOST_ID_MAX])calloc(K93_DESK_MAX_HOSTS, K93_DESK_HOST_ID_MAX);
+
+    size_t migrated = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        K93DeskHostProfile *h = &store->hosts[i];
+        if (h->credential_key[0] == '\0') {
+            continue;
+        }
+        if (k93_desk_credential_is_secret_ref(h->credential_key)) {
+            char sec_id[K93_DESK_HOST_ID_MAX];
+            memset(sec_id, 0, sizeof(sec_id));
+            int ext_rc = k93_desk_secret_ref_extract_id(h->credential_key, sec_id, sizeof(sec_id));
+            /* Always scrub the reference token out of credential_key so it is never sent as a password. */
+            k93_desk_secure_zero(h->credential_key, sizeof(h->credential_key));
+            if (ext_rc == 0) {
+                if (ref_ids) {
+                    k93_desk_copy_str(ref_ids[i], K93_DESK_HOST_ID_MAX, sec_id);
+                }
+                scrub_mask[i] = true;
+                if (cb->load_secret != NULL) {
+                    char plain[K93_DESK_HOST_CRED_MAX];
+                    memset(plain, 0, sizeof(plain));
+                    int lrc = cb->load_secret(cb->ctx, sec_id, plain, sizeof(plain));
+                    if (lrc == 0 && plain[0] != '\0') {
+                        k93_desk_copy_str(h->credential_key, sizeof(h->credential_key), plain);
+                    } else if (lrc < 0) {
+                        /* Transient Keychain/vault error: preserve ref so next save won't delete it. */
+                        k93_desk_copy_str(store->preserved_secret_ids[i], K93_DESK_HOST_ID_MAX, sec_id);
+                    }
+                    k93_desk_secure_zero(plain, sizeof(plain));
+                } else {
+                    k93_desk_copy_str(store->preserved_secret_ids[i], K93_DESK_HOST_ID_MAX, sec_id);
+                }
+            }
+        } else if (cb->store_secret != NULL && h->id[0] != '\0') {
+            /* Legacy v1.2.0 plaintext credential on disk: migrate transparently without losing user data. */
+            if (cb->store_secret(cb->ctx, h->id, h->credential_key) == 0) {
+                migrated++;
+                scrub_mask[i] = true;
+                if (ref_ids) {
+                    k93_desk_copy_str(ref_ids[i], K93_DESK_HOST_ID_MAX, h->id);
+                }
+            }
+        }
+    }
+
+    if (migrated > 0u) {
+        K93DeskHostStore *scrubbed = (K93DeskHostStore *)calloc(1u, sizeof(K93DeskHostStore));
+        if (scrubbed) {
+            *scrubbed = *store;
+            for (size_t i = 0u; i < count; i++) {
+                if (scrub_mask[i]) {
+                    const char *target_id = (ref_ids && ref_ids[i][0] != '\0')
+                        ? ref_ids[i]
+                        : scrubbed->hosts[i].id;
+                    if (target_id && target_id[0] != '\0') {
+                        k93_desk_secure_zero(scrubbed->hosts[i].credential_key,
+                                             sizeof(scrubbed->hosts[i].credential_key));
+                        (void)k93_desk_secret_ref_format(target_id,
+                                                         scrubbed->hosts[i].credential_key,
+                                                         sizeof(scrubbed->hosts[i].credential_key));
+                    }
+                }
+            }
+            (void)k93_desk_host_store_save_file(scrubbed, path);
+            k93_desk_secure_zero(scrubbed, sizeof(*scrubbed));
+            free(scrubbed);
+        }
+    }
+
+    if (ref_ids) {
+        free(ref_ids);
+    }
+    if (out_migrated_count) {
+        *out_migrated_count = migrated;
+    }
+    return 0;
 }

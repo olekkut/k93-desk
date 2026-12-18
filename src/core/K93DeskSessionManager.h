@@ -79,6 +79,7 @@ didReceiveClipboardText:(NSString *)text;
 @property (nonatomic, assign, readonly) BOOL isConnecting;
 @property (nonatomic, assign, readonly) K93DeskProtocolKind activeProtocol;
 @property (nonatomic, assign, readonly) K93DeskConnectionState connectionState;
+@property (nonatomic, assign, readonly) NSInteger lastErrorCode;
 @property (nonatomic, copy, readonly, nullable) NSString *lastErrorMessage;
 @property (nonatomic, copy, readonly, nullable) NSString *statusMessage;
 @property (nonatomic, copy, readonly) NSArray<NSString *> *recentConnectionLog;
@@ -153,6 +154,9 @@ didReceiveClipboardText:(NSString *)text;
 
 /* Return current session stats (or clean disconnected defaults when idle). */
 - (K93DeskSessionStats)currentStats;
+
+/* Return sanitized postmortem summary dictionary from the most recently ended session. */
+- (nullable NSDictionary<NSString *, id> *)lastSessionPostmortem;
 
 @end
 

@@ -49,7 +49,7 @@
  * Internal Constants & Helpers
  * ========================================================================= */
 
-#define K93_ML_DEFAULT_CONNECT_TIMEOUT_MS  6000u
+#define K93_ML_DEFAULT_CONNECT_TIMEOUT_MS  5000u
 #define K93_ML_DEFAULT_IO_TIMEOUT_MS       5000u
 #define K93_ML_HEARTBEAT_INTERVAL_US       1000000ULL
 #define K93_ML_STATS_WINDOW_US             1000000ULL
@@ -3760,6 +3760,47 @@ struct K93MoonlightSession {
     char                     status_msg[K93_DESK_STATUS_MSG_MAX];
 };
 
+static bool k93_ml_is_tailscale_host(const char *host) {
+    if (!host || host[0] == '\0') {
+        return false;
+    }
+    /* Tailscale CGNAT IPv4 range: 100.64.0.0/10 (100.64.x.y .. 100.127.x.y) */
+    if (strncmp(host, "100.", 4u) == 0) {
+        const char *p = host + 4u;
+        unsigned oct2 = 0u;
+        size_t digits = 0u;
+        while (*p >= '0' && *p <= '9' && digits < 4u) {
+            oct2 = oct2 * 10u + (unsigned)(*p - '0');
+            p++;
+            digits++;
+        }
+        if (digits > 0u && *p == '.' && oct2 >= 64u && oct2 <= 127u) {
+            return true;
+        }
+    }
+    /* Tailscale MagicDNS suffix: .ts.net (optional trailing dot) */
+    size_t len = strlen(host);
+    if (len > 0u && host[len - 1u] == '.') {
+        len--;
+    }
+    static const char kTsNet[] = ".ts.net";
+    const size_t slen = sizeof(kTsNet) - 1u;
+    if (len > slen) {
+        const char *tail = host + (len - slen);
+        bool match = true;
+        for (size_t i = 0u; i < slen; i++) {
+            if (tolower((unsigned char)tail[i]) != (unsigned char)kTsNet[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void k93_ml_set_status(K93MoonlightSession *sess, const char *msg) {
     if (!sess || !msg) {
         return;
@@ -3956,6 +3997,7 @@ int k93_ml_session_query_serverinfo(K93MoonlightSession *sess,
     }
     int http_status = 0;
     size_t body_len = 0u;
+    uint64_t t_req0 = k93_ml_now_us();
     rc = k93_ml_http_get(&sess->cfg.endpoint,
                          false,
                          path,
@@ -3965,12 +4007,15 @@ int k93_ml_session_query_serverinfo(K93MoonlightSession *sess,
                          65536u,
                          &body_len,
                          NULL);
+    uint64_t t_req1 = k93_ml_now_us();
     if (rc != K93_ML_OK || http_status != 200) {
         free(body);
         sess->state = K93_DESK_STATE_ERROR;
         k93_ml_set_status(sess, "Serverinfo request failed");
         return (rc != K93_ML_OK) ? rc : K93_ML_ERR_PROTOCOL;
     }
+    /* Seed real RTT immediately from /serverinfo round-trip (refined by UDP control pings). */
+    (void)k93_ml_rtt_record_pong(&sess->rtt, 1u, t_req0, (t_req1 > t_req0) ? t_req1 : (t_req0 + 1000ULL));
 
     K93MoonlightServerInfo info;
     rc = k93_ml_parse_serverinfo_xml(body, body_len, &info);
@@ -4339,13 +4384,18 @@ int k93_ml_session_start_stream(K93MoonlightSession *sess,
         return rc;
     }
 
-    /* Enforce Wired USB 127.0.0.1 loopback even if sessionUrl0 advertises LAN IP */
+    /* Enforce Wired USB 127.0.0.1 loopback or Tailscale/MagicDNS endpoint even if sessionUrl0 advertises LAN IP */
+    bool prefer_endpoint_host = (sess->cfg.endpoint.is_wired_usb ||
+                                 k93_ml_is_tailscale_host(sess->cfg.endpoint.host) ||
+                                 lres.rtsp_host[0] == '\0' ||
+                                 strcmp(lres.rtsp_host, "0.0.0.0") == 0 ||
+                                 strcmp(lres.rtsp_host, "::") == 0);
     if (sess->cfg.endpoint.is_wired_usb) {
         (void)k93_ml_copy_cstr(sess->rtsp_host, sizeof(sess->rtsp_host), "127.0.0.1");
-    } else if (lres.rtsp_host[0] != '\0') {
-        (void)k93_ml_copy_cstr(sess->rtsp_host, sizeof(sess->rtsp_host), lres.rtsp_host);
-    } else {
+    } else if (prefer_endpoint_host) {
         (void)k93_ml_copy_cstr(sess->rtsp_host, sizeof(sess->rtsp_host), sess->cfg.endpoint.host);
+    } else {
+        (void)k93_ml_copy_cstr(sess->rtsp_host, sizeof(sess->rtsp_host), lres.rtsp_host);
     }
     sess->rtsp_port = (lres.rtsp_port != 0u) ? lres.rtsp_port : sess->cfg.endpoint.rtsp_port;
 
@@ -4356,10 +4406,21 @@ int k93_ml_session_start_stream(K93MoonlightSession *sess,
     rtsp_tcfg.timeout_ms = sess->cfg.connect_timeout_ms;
 
     K93TLSStream *rtsp = NULL;
-    if (k93_stream_connect(sess->rtsp_host, sess->rtsp_port, &rtsp_tcfg, &rtsp) != K93_STREAM_OK || !rtsp) {
+    int rtsp_src = k93_stream_connect(sess->rtsp_host, sess->rtsp_port, &rtsp_tcfg, &rtsp);
+    if ((rtsp_src != K93_STREAM_OK || !rtsp) &&
+        !prefer_endpoint_host &&
+        sess->cfg.endpoint.host[0] != '\0' &&
+        strcmp(sess->rtsp_host, sess->cfg.endpoint.host) != 0) {
+        /* Fallback to configured endpoint host (NAT / VPN / Tailscale port-forward). */
+        (void)k93_ml_copy_cstr(sess->rtsp_host, sizeof(sess->rtsp_host), sess->cfg.endpoint.host);
+        rtsp_src = k93_stream_connect(sess->rtsp_host, sess->rtsp_port, &rtsp_tcfg, &rtsp);
+    }
+    if (rtsp_src != K93_STREAM_OK || !rtsp) {
         sess->state = K93_DESK_STATE_ERROR;
-        k93_ml_set_status(sess, "RTSP TCP connect failed");
-        return K93_ML_ERR_NETWORK;
+        k93_ml_set_status(sess, (rtsp_src == K93_STREAM_ERR_TIMEOUT)
+                                    ? "RTSP TCP connect timed out"
+                                    : "RTSP TCP connect failed");
+        return (rtsp_src == K93_STREAM_ERR_TIMEOUT) ? K93_ML_ERR_TIMEOUT : K93_ML_ERR_NETWORK;
     }
 
     char rtsp_req[4096];
@@ -4370,17 +4431,20 @@ int k93_ml_session_start_stream(K93MoonlightSession *sess,
     sess->ping_payload[0] = '\0';
 
     /* OPTIONS */
+    uint64_t t_opt0 = k93_ml_now_us();
     rc = k93_ml_rtsp_build_options(sess->rtsp_host, sess->rtsp_port, cseq++,
                                    rtsp_req, sizeof(rtsp_req), &rtsp_req_len);
     if (rc == K93_ML_OK) {
         rc = k93_ml_rtsp_exchange(rtsp, rtsp_req, rtsp_req_len, &resp);
     }
+    uint64_t t_opt1 = k93_ml_now_us();
     if (rc != K93_ML_OK || resp.status_code != 200) {
         k93_stream_close(rtsp);
         sess->state = K93_DESK_STATE_ERROR;
         k93_ml_set_status(sess, "RTSP OPTIONS failed");
         return (rc != K93_ML_OK) ? rc : K93_ML_ERR_PROTOCOL;
     }
+    (void)k93_ml_rtt_record_pong(&sess->rtt, 1u, t_opt0, (t_opt1 > t_opt0) ? t_opt1 : (t_opt0 + 1000ULL));
 
     /* DESCRIBE */
     rc = k93_ml_rtsp_build_describe(sess->rtsp_host, sess->rtsp_port, cseq++,
@@ -4904,6 +4968,13 @@ int k93_ml_session_poll(K93MoonlightSession *sess,
                     }
                     k93_ml_session_stop(sess);
                     return K93_ML_ERR_CLOSED;
+                }
+                if (ecmd == K93_ML_ENET_CMD_PONG && sess->last_heartbeat_us > 0u &&
+                    now_us >= sess->last_heartbeat_us) {
+                    (void)k93_ml_rtt_record_pong(&sess->rtt,
+                                                 (sess->rtt.next_seq > 0u) ? sess->rtt.next_seq : 1u,
+                                                 sess->last_heartbeat_us,
+                                                 now_us);
                 }
                 if (epay && eplen >= K93_ML_CTRL_HEADER_SIZE) {
                     ctrl_ptr = epay;

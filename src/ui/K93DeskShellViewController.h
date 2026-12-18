@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <K93ApplianceKit.h>
+#import "ui/K93DeskDiagnosticsViewController.h"
 
 @class K93DeskSessionManager;
 @class K93DeskHostsViewController;
@@ -14,7 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
  *   0: Hosts       (K93DeskHostsViewController)
  *   1: Monitor     (K93DeskCanvasViewController)
  *   2: Protocols   (K93DeskProtocolsViewController)
- *   3: Diagnostics (K93DiagnosticsViewController, topContentInset = 76.0f)
+ *   3: Diagnostics (K93DeskDiagnosticsViewController: System & TLS + Telemetry Flight Recorder, topContentInset = 76.0f)
  */
 @interface K93DeskShellViewController : K93ApplianceShellViewController
 
@@ -22,7 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) K93DeskHostsViewController *hostsVC;
 @property (nonatomic, strong, readonly) K93DeskCanvasViewController *canvasVC;
 @property (nonatomic, strong, readonly) K93DeskProtocolsViewController *protocolsVC;
-@property (nonatomic, strong, readonly) K93DiagnosticsViewController *diagnosticsVC;
+@property (nonatomic, strong, readonly) K93DeskDiagnosticsViewController *diagnosticsVC;
 
 - (instancetype)initWithTheme:(nullable K93Theme *)theme;
 - (instancetype)initWithSessionManager:(nullable K93DeskSessionManager *)sessionManager

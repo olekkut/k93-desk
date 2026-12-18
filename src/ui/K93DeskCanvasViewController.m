@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+NSString * const K93DeskHostDidRequestDisableTLSNotification = @"K93DeskHostDidRequestDisableTLSNotification";
+NSString * const K93DeskHostIdUserInfoKey = @"hostId";
+
 /* Weak NSTimer proxy prevents NSTimer -> ViewController strong retain cycles. */
 @interface K93DeskCanvasTimerProxy : NSObject
 @property (nonatomic, weak) id target;
@@ -32,6 +35,29 @@ static void k93_desk_canvas_secure_zero(void *ptr, size_t len) {
     while (len-- > 0u) {
         *p++ = 0u;
     }
+}
+
+static void k93_desk_canvas_copy_nsstring(char *dst, size_t cap, NSString * _Nullable str) {
+    if (!dst || cap == 0u) return;
+    if (!str || str.length == 0) {
+        dst[0] = '\0';
+        return;
+    }
+    const char *utf8 = str.UTF8String;
+    if (!utf8) {
+        dst[0] = '\0';
+        return;
+    }
+    strncpy(dst, utf8, cap - 1u);
+    dst[cap - 1u] = '\0';
+}
+
+static BOOL k93_desk_canvas_error_needs_auth_prompt(NSError * _Nullable error) {
+    if (!error) return NO;
+    NSInteger code = error.code;
+    return (code == K93DeskErrorAuthFailed ||
+            code == K93DeskErrorCredentialsRequired ||
+            code == K93DeskErrorPairingRequired);
 }
 
 static UIButton *k93_desk_canvas_make_tool_button(NSString *title,
@@ -142,17 +168,23 @@ static void k93_desk_map_function_key(NSInteger fIndex,
 @property (nonatomic, strong) UILabel *connectingStageLabel;
 @property (nonatomic, strong) UIButton *connectingCancelButton;
 
-/* Connection Error card with exact reason, recent log, Retry / Edit Host / Back to Hosts */
+/* Connection Error card with exact reason, TLS mismatch recovery banner, recent log, Retry / Edit Host / Back to Hosts */
 @property (nonatomic, strong) UIView *errorCard;
 @property (nonatomic, strong) UIImageView *errorBgView;
 @property (nonatomic, strong) K93StatusBadgeView *errorBadge;
 @property (nonatomic, strong) UILabel *errorTitleLabel;
 @property (nonatomic, strong) UILabel *errorReasonLabel;
+@property (nonatomic, strong) UIView *errorTLSBannerView;
+@property (nonatomic, strong) UILabel *errorTLSBannerLabel;
+@property (nonatomic, strong) UIButton *errorDisableTLSButton;
 @property (nonatomic, strong) UIView *errorLogContainer;
 @property (nonatomic, strong) UILabel *errorLogLabel;
 @property (nonatomic, strong) UIButton *errorRetryButton;
 @property (nonatomic, strong) UIButton *errorEditHostButton;
 @property (nonatomic, strong) UIButton *errorBackHostsButton;
+@property (nonatomic, assign) BOOL lastErrorWasTLSMismatch;
+@property (nonatomic, strong, nullable) NSError *lastTLSMismatchError;
+@property (nonatomic, assign, readwrite) BOOL showingTLSMismatchBanner;
 
 /* Live Stats HUD */
 @property (nonatomic, strong) UIView *hudCard;
@@ -189,12 +221,17 @@ static void k93_desk_map_function_key(NSInteger fIndex,
 @property (nonatomic, assign, readwrite) BOOL showingGLES444Surface;
 @property (nonatomic, assign) BOOL syntheticPatternActive;
 
+/* Guard against duplicate/recursive credentials or pairing prompt sheets */
+@property (nonatomic, assign) BOOL authPromptPresented;
+@property (nonatomic, weak, nullable) K93OverlayViewController *activeAuthPrompt;
+
 @property (nonatomic, strong, nullable) NSTimer *statsTimer;
 @end
 
 @implementation K93DeskCanvasViewController {
     K93DeskSessionStats _latestStats;
     volatile int32_t _presentScheduled;
+    volatile int32_t _presentRequestSeq;
     volatile int32_t _fallbackInflightDirtyRects;
 }
 
@@ -362,6 +399,8 @@ static void k93_desk_map_function_key(NSInteger fIndex,
     [nc addObserver:self selector:@selector(handleAppWillResign:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [nc addObserver:self selector:@selector(handleAppDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [nc addObserver:self selector:@selector(handleKeyboardWillChangeFrame:) name:UIKeyboardWillChangeFrameNotification object:nil];
+    [nc addObserver:self selector:@selector(handleKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
+    [nc addObserver:self selector:@selector(handleKeyboardDidHide:) name:UIKeyboardDidHideNotification object:nil];
     [nc addObserver:self selector:@selector(handleSessionStateNotification:) name:K93DeskSessionDidChangeStateNotification object:nil];
 
     [self updateVisualState];
@@ -473,6 +512,29 @@ static void k93_desk_map_function_key(NSInteger fIndex,
     self.errorReasonLabel.numberOfLines = 3;
     self.errorReasonLabel.textColor = self.theme.destructiveOnGlassColor;
     [self.errorCard addSubview:self.errorReasonLabel];
+
+    /* Inline TLS-vs-plaintext mismatch recovery banner (iOS 8.4.1 safe K93 glass card) */
+    self.errorTLSBannerView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.errorTLSBannerView.layer.cornerRadius = 8.0f;
+    self.errorTLSBannerView.layer.borderWidth = 1.0f;
+    self.errorTLSBannerView.hidden = YES;
+    [self.errorCard addSubview:self.errorTLSBannerView];
+
+    self.errorTLSBannerLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.errorTLSBannerLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.5f]
+                                 ?: [UIFont systemFontOfSize:12.5f];
+    self.errorTLSBannerLabel.textAlignment = NSTextAlignmentCenter;
+    self.errorTLSBannerLabel.numberOfLines = 3;
+    [self.errorTLSBannerView addSubview:self.errorTLSBannerLabel];
+
+    self.errorDisableTLSButton = k93_desk_canvas_make_tool_button(@"Disable TLS & Retry", @"refresh", self.theme, NO);
+    self.errorDisableTLSButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.5f];
+    [self.errorDisableTLSButton addTarget:self
+                                   action:@selector(handleDisableTLSAndRetryTapped)
+                         forControlEvents:UIControlEventTouchUpInside];
+    self.errorDisableTLSButton.hidden = YES;
+    [self.errorCard addSubview:self.errorDisableTLSButton];
+    [self applyTLSBannerColorsForTheme:self.theme];
 
     self.errorLogContainer = [[UIView alloc] initWithFrame:CGRectZero];
     self.errorLogContainer.backgroundColor = self.theme.codeBackgroundColor;
@@ -587,6 +649,8 @@ static void k93_desk_map_function_key(NSInteger fIndex,
 
     self.accessoryBar = [[K93KeyboardAccessoryBar alloc] initWithItems:items theme:self.theme];
     self.accessoryBar.hidden = YES;
+    self.accessoryBar.alpha = 0.0f;
+    self.accessoryBar.userInteractionEnabled = NO;
 
     __weak typeof(self) weakSelf = self;
     self.accessoryBar.onKeyText = ^(NSString *text, K93KeyModifierFlags barMods) {
@@ -682,6 +746,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if (!self.virtualKeyboardVisible) {
+        self.keyboardOverlapHeight = 0.0f;
+        self.accessoryBar.hidden = YES;
+        self.accessoryBar.alpha = 0.0f;
+        self.accessoryBar.userInteractionEnabled = NO;
+    }
     [self updateVisualState];
     [self refreshStatsHUD];
 }
@@ -764,13 +834,53 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)handleKeyboardWillChangeFrame:(NSNotification *)note {
+    if (!self.virtualKeyboardVisible) {
+        /* Ignore software keyboard from modal overlays; keep canvas accessory bar strictly hidden. */
+        self.keyboardOverlapHeight = 0.0f;
+        self.accessoryBar.hidden = YES;
+        self.accessoryBar.alpha = 0.0f;
+        self.accessoryBar.userInteractionEnabled = NO;
+        return;
+    }
     CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     CGRect localFrame = [self.view convertRect:endFrame fromView:nil];
     CGFloat overlap = MAX(0.0f, CGRectGetHeight(self.view.bounds) - CGRectGetMinY(localFrame));
     if (overlap < 1.0f) overlap = 0.0f;
+    CGFloat prevOverlap = self.keyboardOverlapHeight;
     self.keyboardOverlapHeight = overlap;
+    if (prevOverlap > 1.0f && overlap < 1.0f) {
+        /* System keyboard dismissed via iPad dismiss key: hide accessory bar cleanly. */
+        [self setVirtualKeyboardVisible:NO animated:YES];
+        return;
+    }
     [self.view setNeedsLayout];
     [self.view layoutIfNeeded];
+}
+
+- (void)handleKeyboardWillHide:(NSNotification *)note {
+    (void)note;
+    self.keyboardOverlapHeight = 0.0f;
+    if (self.virtualKeyboardVisible) {
+        [self setVirtualKeyboardVisible:NO animated:NO];
+    } else if (self.isViewLoaded) {
+        self.accessoryBar.hidden = YES;
+        self.accessoryBar.alpha = 0.0f;
+        self.accessoryBar.userInteractionEnabled = NO;
+        [self.view setNeedsLayout];
+    }
+}
+
+- (void)handleKeyboardDidHide:(NSNotification *)note {
+    (void)note;
+    self.keyboardOverlapHeight = 0.0f;
+    if (self.virtualKeyboardVisible && ![self.hiddenTextField isFirstResponder]) {
+        [self setVirtualKeyboardVisible:NO animated:NO];
+    } else if (!self.virtualKeyboardVisible && self.isViewLoaded) {
+        self.accessoryBar.hidden = YES;
+        self.accessoryBar.alpha = 0.0f;
+        self.accessoryBar.userInteractionEnabled = NO;
+        [self.view setNeedsLayout];
+    }
 }
 
 #pragma mark - Layout & Visual State
@@ -837,28 +947,62 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                                                    cancelBtnW,
                                                    38.0f);
 
-    /* Error card with exact reason + optional recent connection log */
+    /* Error card with exact reason + optional TLS mismatch recovery banner + recent connection log */
     BOOL showLogBox = !self.errorLogContainer.hidden;
+    BOOL showTLSBanner = !self.errorTLSBannerView.hidden;
     CGFloat errW = MIN(560.0f, w - 48.0f);
-    CGFloat errH = showLogBox ? 324.0f : 236.0f;
+    CGFloat errH = 236.0f;
+    if (showTLSBanner) {
+        errH += 108.0f;
+    }
+    if (showLogBox) {
+        errH += 88.0f;
+    }
+    CGFloat maxErrH = MAX(236.0f, h - safeTop - 76.0f);
+    if (errH > maxErrH) {
+        errH = floorf((float)maxErrH);
+    }
     self.errorCard.frame = CGRectMake(floorf((float)((w - errW) * 0.5f)),
-                                      floorf((float)MAX(safeTop + 42.0f, (h - errH) * 0.5f)),
+                                      floorf((float)MAX(safeTop + 38.0f, (h - errH) * 0.5f)),
                                       errW,
                                       errH);
     self.errorBgView.frame = self.errorCard.bounds;
-    CGSize eBadgeSz = [self.errorBadge sizeThatFits:CGSizeMake(220.0f, 24.0f)];
+    CGSize eBadgeSz = [self.errorBadge sizeThatFits:CGSizeMake(240.0f, 24.0f)];
     CGFloat eBadgeW = ceilf((float)MAX(eBadgeSz.width, 136.0f));
-    self.errorBadge.frame = CGRectMake(floorf((float)((errW - eBadgeW) * 0.5f)), 18.0f, eBadgeW, 24.0f);
-    self.errorTitleLabel.frame = CGRectMake(20.0f, 48.0f, errW - 40.0f, 24.0f);
-    self.errorReasonLabel.frame = CGRectMake(24.0f, 76.0f, errW - 48.0f, 56.0f);
+    self.errorBadge.frame = CGRectMake(floorf((float)((errW - eBadgeW) * 0.5f)), 16.0f, eBadgeW, 24.0f);
+    self.errorTitleLabel.frame = CGRectMake(20.0f, 46.0f, errW - 40.0f, 24.0f);
+    self.errorReasonLabel.frame = CGRectMake(24.0f, 74.0f, errW - 48.0f, 52.0f);
+
+    CGFloat cursorY = 132.0f;
+    CGFloat eBtnY = errH - 52.0f;
+
+    if (showTLSBanner) {
+        CGFloat bannerH = 54.0f;
+        self.errorTLSBannerView.frame = CGRectMake(20.0f, cursorY, errW - 40.0f, bannerH);
+        self.errorTLSBannerLabel.frame = CGRectMake(10.0f, 4.0f, errW - 60.0f, bannerH - 8.0f);
+        cursorY += bannerH + 8.0f;
+        CGFloat disW = MIN(260.0f, errW - 40.0f);
+        self.errorDisableTLSButton.frame = CGRectMake(floorf((float)((errW - disW) * 0.5f)), cursorY, disW, 38.0f);
+        cursorY += 38.0f + 10.0f;
+    } else {
+        self.errorTLSBannerView.frame = CGRectZero;
+        self.errorDisableTLSButton.frame = CGRectZero;
+    }
+
     if (showLogBox) {
-        self.errorLogContainer.frame = CGRectMake(20.0f, 138.0f, errW - 40.0f, 114.0f);
-        self.errorLogLabel.frame = CGRectMake(10.0f, 6.0f, errW - 60.0f, 102.0f);
+        CGFloat logAvail = eBtnY - cursorY - 10.0f;
+        if (logAvail >= 44.0f) {
+            CGFloat logH = MIN(114.0f, logAvail);
+            self.errorLogContainer.frame = CGRectMake(20.0f, cursorY, errW - 40.0f, logH);
+            self.errorLogLabel.frame = CGRectMake(10.0f, 6.0f, errW - 60.0f, MAX(20.0f, logH - 12.0f));
+        } else {
+            self.errorLogContainer.frame = CGRectZero;
+            self.errorLogLabel.frame = CGRectZero;
+        }
     }
     CGFloat eBtnGap = 10.0f;
     CGFloat eBtnPad = 20.0f;
     CGFloat eBtnW = floorf((float)((errW - eBtnPad * 2.0f - eBtnGap * 2.0f) / 3.0f));
-    CGFloat eBtnY = errH - 54.0f;
     self.errorRetryButton.frame = CGRectMake(eBtnPad, eBtnY, eBtnW, 38.0f);
     self.errorEditHostButton.frame = CGRectMake(eBtnPad + eBtnW + eBtnGap, eBtnY, eBtnW, 38.0f);
     self.errorBackHostsButton.frame = CGRectMake(errW - eBtnPad - eBtnW, eBtnY, eBtnW, 38.0f);
@@ -867,31 +1011,42 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CGFloat hudH = 34.0f;
     CGSize modeSz = [self.hudModeBadge sizeThatFits:CGSizeMake(140.0f, 22.0f)];
     CGFloat modeW = ceilf((float)MAX(modeSz.width, 64.0f));
-    CGSize hudTextSz = [self.hudLabel.text sizeWithAttributes:@{ NSFontAttributeName: self.hudLabel.font }];
+    CGFloat maxHudTextW = MAX(80.0f, w - 32.0f - modeW - 34.0f);
+    CGSize hudTextSz = [self.hudLabel sizeThatFits:CGSizeMake(maxHudTextW, hudH)];
     CGFloat hudW = MIN(w - 32.0f, ceilf((float)hudTextSz.width) + modeW + 34.0f);
     self.hudCard.frame = CGRectMake(16.0f, safeTop, floorf((float)hudW), hudH);
     self.hudBgView.frame = self.hudCard.bounds;
     self.hudModeBadge.frame = CGRectMake(8.0f, 6.0f, modeW, 22.0f);
     self.hudLabel.frame = CGRectMake(8.0f + modeW + 8.0f, 0.0f, floorf((float)(hudW - modeW - 24.0f)), hudH);
 
-    /* Docked K93KeyboardAccessoryBar (above soft keyboard when visible) */
+    /* Docked K93KeyboardAccessoryBar: strictly hidden & tucked offscreen unless virtualKeyboardVisible == YES */
     CGFloat kbBarH = 44.0f;
-    CGFloat kbBottomInset = self.virtualKeyboardVisible ? (self.keyboardOverlapHeight + kbBarH) : 0.0f;
-    self.accessoryBar.frame = CGRectMake(0.0f,
-                                         floorf((float)(h - self.keyboardOverlapHeight - kbBarH)),
-                                         w,
-                                         kbBarH);
+    BOOL showAccessory = self.virtualKeyboardVisible;
+    self.accessoryBar.hidden = !showAccessory;
+    self.accessoryBar.alpha = showAccessory ? 1.0f : 0.0f;
+    self.accessoryBar.userInteractionEnabled = showAccessory;
+    CGFloat kbBottomInset = showAccessory ? (self.keyboardOverlapHeight + kbBarH) : 0.0f;
+    if (showAccessory) {
+        self.accessoryBar.frame = CGRectMake(0.0f,
+                                             floorf((float)(h - self.keyboardOverlapHeight - kbBarH)),
+                                             w,
+                                             kbBarH);
+    } else {
+        self.accessoryBar.frame = CGRectMake(0.0f, floorf((float)(h + 16.0f)), w, kbBarH);
+    }
 
     /* Floating collapsible toolbar positioned neatly above bottom edge or accessory bar */
     CGFloat tbH = 44.0f;
     CGFloat tbY = floorf((float)(h - kbBottomInset - tbH - 12.0f));
-    NSArray<UIButton *> *extraBtns = @[
+    UIButton *extraBtns[7] = {
         self.still444Button, self.touchModeButton, self.keyboardButton,
         self.kioskButton, self.idrResetButton, self.hudToggleButton,
         self.disconnectButton
-    ];
-    for (UIButton *eb in extraBtns) {
-        eb.hidden = self.toolbarCollapsed;
+    };
+    for (size_t i = 0u; i < 7u; i++) {
+        if (extraBtns[i]) {
+            extraBtns[i].hidden = self.toolbarCollapsed;
+        }
     }
 
     if (self.toolbarCollapsed) {
@@ -900,15 +1055,17 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         self.toolbarBgView.frame = self.toolbarContainer.bounds;
         self.collapseButton.frame = CGRectMake(6.0f, 5.0f, cw - 12.0f, 34.0f);
     } else {
-        NSArray<UIButton *> *allBtns = @[
+        UIButton *allBtns[8] = {
             self.collapseButton, self.still444Button, self.touchModeButton,
             self.keyboardButton, self.kioskButton, self.idrResetButton,
             self.hudToggleButton, self.disconnectButton
-        ];
+        };
         CGFloat x = 8.0f;
         CGFloat gap = 6.0f;
-        UIFont *bf = self.collapseButton.titleLabel.font;
-        for (UIButton *btn in allBtns) {
+        UIFont *bf = self.collapseButton.titleLabel.font ?: [UIFont boldSystemFontOfSize:12.0f];
+        for (size_t i = 0u; i < 8u; i++) {
+            UIButton *btn = allBtns[i];
+            if (!btn) continue;
             NSString *t = [btn titleForState:UIControlStateNormal] ?: @"";
             CGSize tsz = [t sizeWithAttributes:@{ NSFontAttributeName: bf }];
             CGFloat bw = MAX(68.0f, ceilf((float)tsz.width) + 34.0f);
@@ -959,7 +1116,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 
     BOOL showError = (!isStreaming && !isConnecting && !self.syntheticPatternActive &&
-                      (state == K93_DESK_STATE_ERROR || lastErr.length > 0));
+                      (state == K93_DESK_STATE_ERROR || lastErr.length > 0 || self.lastErrorWasTLSMismatch));
     BOOL showStage = isStreaming || self.syntheticPatternActive;
 
     self.connectingCard.hidden = !isConnecting;
@@ -970,6 +1127,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     self.trackpadCursorView.hidden = (!showStage || !self.trackpadMode);
     self.hudCard.hidden = !self.statsHUDVisible;
     self.accessoryBar.hidden = !self.virtualKeyboardVisible;
+    self.accessoryBar.alpha = self.virtualKeyboardVisible ? 1.0f : 0.0f;
+    self.accessoryBar.userInteractionEnabled = self.virtualKeyboardVisible;
 
     if (isConnecting) {
         if (!self.connectingSpinner.isAnimating) {
@@ -1009,12 +1168,36 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 
     if (showError) {
-        self.errorBadge.text = @"CONNECTION FAILED";
-        self.errorBadge.level = K93SemanticLevelDanger;
+        BOOL isTLSMismatch = self.lastErrorWasTLSMismatch ||
+                             (self.sessionManager.lastErrorCode == K93DeskErrorTLSMismatch);
+        K93DeskHostProfile lastProf;
+        memset(&lastProf, 0, sizeof(lastProf));
+        BOOL gotLast = [self.sessionManager getLastAttemptedProfile:&lastProf];
+        BOOL canDisableTLS = isTLSMismatch && ((gotLast && lastProf.tls_enabled) ||
+                                               (!gotLast && self.lastErrorWasTLSMismatch));
+
+        self.showingTLSMismatchBanner = canDisableTLS;
+        self.errorTLSBannerView.hidden = !canDisableTLS;
+        self.errorDisableTLSButton.hidden = !canDisableTLS;
+
+        if (canDisableTLS) {
+            self.errorBadge.text = @"TLS MISMATCH";
+            self.errorBadge.level = K93SemanticLevelWarning;
+            if (gotLast && lastProf.protocol == K93_DESK_PROTO_BEAM) {
+                self.errorTLSBannerLabel.text = @"Host appears to be running plaintext open-LAN K93Beam without TLS. Turn TLS OFF and reconnect?";
+            } else if (gotLast && lastProf.protocol == K93_DESK_PROTO_VNC) {
+                self.errorTLSBannerLabel.text = @"VNC host rejected TLS (likely plaintext LAN / macOS ARD). Turn TLS OFF and reconnect?";
+            } else {
+                self.errorTLSBannerLabel.text = @"Server rejected TLS handshake because it expects plaintext LAN. Disable TLS and retry?";
+            }
+            self.errorDisableTLSButton.enabled = YES;
+            self.errorDisableTLSButton.alpha = 1.0f;
+        } else {
+            self.errorBadge.text = @"CONNECTION FAILED";
+            self.errorBadge.level = K93SemanticLevelDanger;
+        }
         [self.errorBadge applyTheme:self.theme];
 
-        K93DeskHostProfile lastProf;
-        BOOL gotLast = [self.sessionManager getLastAttemptedProfile:&lastProf];
         if (gotLast) {
             const char *effAddr = k93_desk_effective_host_address(&lastProf);
             uint16_t effPort = k93_desk_effective_host_port(&lastProf);
@@ -1035,9 +1218,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             self.errorEditHostButton.alpha = 0.45f;
         }
 
-        self.errorReasonLabel.text = lastErr.length > 0
+        NSString *reasonText = (lastErr.length > 0)
             ? lastErr
-            : @"Unable to establish remote desktop connection.";
+            : (self.lastTLSMismatchError.localizedDescription.length > 0
+               ? self.lastTLSMismatchError.localizedDescription
+               : @"Unable to establish remote desktop connection.");
+        self.errorReasonLabel.text = reasonText;
 
         NSArray<NSString *> *logs = self.sessionManager.recentConnectionLog;
         if (logs.count > 0) {
@@ -1049,10 +1235,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             self.errorLogLabel.text = @"";
             self.errorLogContainer.hidden = YES;
         }
+    } else {
+        self.showingTLSMismatchBanner = NO;
+        self.errorTLSBannerView.hidden = YES;
+        self.errorDisableTLSButton.hidden = YES;
     }
 
     [self.touchModeButton setTitle:(self.trackpadMode ? @"Trackpad" : @"Direct") forState:UIControlStateNormal];
-    [self.still444Button setTitle:(self.showingGLES444Surface ? @"4:4:4 ON" : @"4:4:4") forState:UIControlStateNormal];
+    [self updateStill444ToolbarBadge];
     [self.kioskButton setTitle:(self.kioskFullscreen ? @"Exit Kiosk" : @"Kiosk") forState:UIControlStateNormal];
     [self.disconnectButton setTitle:(isConnecting ? @"Cancel" : @"End") forState:UIControlStateNormal];
     BOOL canEnd = showStage || isConnecting;
@@ -1062,10 +1252,39 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [self.view setNeedsLayout];
 }
 
+- (void)applyTLSBannerColorsForTheme:(K93Theme *)theme {
+    if (!theme || !self.errorTLSBannerView) return;
+    if (theme.isEInk) {
+        self.errorTLSBannerView.backgroundColor = [UIColor whiteColor];
+        self.errorTLSBannerView.layer.borderWidth = 1.5f;
+        self.errorTLSBannerView.layer.borderColor = [UIColor blackColor].CGColor;
+        self.errorTLSBannerLabel.textColor = [UIColor blackColor];
+    } else if (theme.isDark) {
+        self.errorTLSBannerView.backgroundColor = [theme.warningColor colorWithAlphaComponent:0.16f];
+        self.errorTLSBannerView.layer.borderWidth = 1.0f;
+        self.errorTLSBannerView.layer.borderColor = [theme.warningColor colorWithAlphaComponent:0.55f].CGColor;
+        self.errorTLSBannerLabel.textColor = theme.primaryOnGlassColor;
+    } else {
+        self.errorTLSBannerView.backgroundColor = [theme.warningColor colorWithAlphaComponent:0.12f];
+        self.errorTLSBannerView.layer.borderWidth = 1.0f;
+        self.errorTLSBannerView.layer.borderColor = [theme.warningColor colorWithAlphaComponent:0.45f].CGColor;
+        self.errorTLSBannerLabel.textColor = theme.primaryOnGlassColor;
+    }
+    if (self.errorDisableTLSButton) {
+        UIImage *pill = [K93GlassAssetFactory pillImageForTheme:theme];
+        [self.errorDisableTLSButton setBackgroundImage:pill forState:UIControlStateNormal];
+        [self.errorDisableTLSButton setTitleColor:theme.accentOnGlassColor forState:UIControlStateNormal];
+        UIImage *ic = [K93GlassAssetFactory vectorIconNamed:@"refresh" size:13.0f color:theme.accentOnGlassColor];
+        if (ic) {
+            [self.errorDisableTLSButton setImage:ic forState:UIControlStateNormal];
+        }
+    }
+}
+
 - (void)applyTheme:(K93Theme *)theme {
     if (!theme) return;
     self.theme = theme;
-    if (!self.isViewLoaded) return;
+    if (!self.isViewLoaded || !self.standbyCard) return;
     [self.accessoryBar applyTheme:theme];
 
     UIImage *sheetImg = [K93GlassAssetFactory sheetCardImageForTheme:theme];
@@ -1085,6 +1304,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [self.errorBadge applyTheme:theme];
     self.errorTitleLabel.textColor = theme.primaryOnGlassColor;
     self.errorReasonLabel.textColor = theme.destructiveOnGlassColor;
+    [self applyTLSBannerColorsForTheme:theme];
     self.errorLogContainer.backgroundColor = theme.codeBackgroundColor;
     self.errorLogContainer.layer.borderColor = theme.hairlineColor.CGColor;
     self.errorLogLabel.textColor = theme.codeTextColor;
@@ -1095,20 +1315,21 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
     self.toolbarBgView.image = [K93GlassAssetFactory capsulePillImageForTheme:theme];
     UIImage *pill = [K93GlassAssetFactory pillImageForTheme:theme];
-    NSArray<UIButton *> *normalBtns = @[
+    UIButton *normalBtns[12] = {
         self.openHostsButton, self.testPatternButton,
         self.errorRetryButton, self.errorEditHostButton, self.errorBackHostsButton,
         self.collapseButton, self.still444Button, self.touchModeButton,
         self.keyboardButton, self.kioskButton, self.idrResetButton, self.hudToggleButton
-    ];
-    NSArray<NSString *> *normalIcons = @[
+    };
+    NSString *normalIcons[12] = {
         @"server", @"grid",
         @"refresh", @"sliders", @"server",
         @"sliders", @"code", @"spark",
         @"keyboard", @"fullscreen", @"refresh", @"info"
-    ];
-    for (NSUInteger i = 0; i < normalBtns.count; i++) {
+    };
+    for (size_t i = 0u; i < 12u; i++) {
         UIButton *b = normalBtns[i];
+        if (!b) continue;
         [b setBackgroundImage:pill forState:UIControlStateNormal];
         [b setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
         [b setImage:[K93GlassAssetFactory vectorIconNamed:normalIcons[i] size:13.0f color:theme.accentOnGlassColor]
@@ -1123,6 +1344,70 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [self.connectingCancelButton setTitleColor:theme.destructiveOnGlassColor forState:UIControlStateNormal];
     [self.connectingCancelButton setImage:[K93GlassAssetFactory vectorIconNamed:@"close" size:13.0f color:theme.destructiveOnGlassColor]
                                  forState:UIControlStateNormal];
+
+    [self updateStill444ToolbarBadge];
+    [self refreshStatsHUD];
+}
+
+- (BOOL)isEffective444Active {
+    if (self.sessionManager.isStreaming) {
+        return self.sessionManager.isStill444Active || _latestStats.is_still_444;
+    }
+    if (self.syntheticPatternActive) {
+        return YES;
+    }
+    return self.showingGLES444Surface;
+}
+
+- (void)updateStill444ToolbarBadge {
+    if (!self.still444Button) return;
+    BOOL is444 = [self isEffective444Active];
+    if (is444) {
+        [self.still444Button setTitle:@"4:4:4" forState:UIControlStateNormal];
+        [self.still444Button setTitleColor:self.theme.successColor forState:UIControlStateNormal];
+        UIImage *ic = [K93GlassAssetFactory vectorIconNamed:@"code" size:13.0f color:self.theme.successColor];
+        if (ic) {
+            [self.still444Button setImage:ic forState:UIControlStateNormal];
+        }
+    } else {
+        [self.still444Button setTitle:@"FAST" forState:UIControlStateNormal];
+        [self.still444Button setTitleColor:self.theme.accentOnGlassColor forState:UIControlStateNormal];
+        UIImage *ic = [K93GlassAssetFactory vectorIconNamed:@"spark" size:13.0f color:self.theme.accentOnGlassColor];
+        if (ic) {
+            [self.still444Button setImage:ic forState:UIControlStateNormal];
+        }
+    }
+}
+
+- (UIColor *)hudColorForRSSMB:(double)rssMB {
+    if (rssMB < 30.0) {
+        return self.theme.successColor;
+    } else if (rssMB <= 45.0) {
+        return self.theme.warningColor;
+    }
+    return self.theme.dangerColor;
+}
+
+- (void)setHUDPrefix:(NSString *)prefix rssMB:(double)rssMB {
+    UIFont *baseFont = [UIFont fontWithName:@"Menlo" size:11.5f] ?: [UIFont systemFontOfSize:11.5f];
+    UIFont *rssFont = [UIFont fontWithName:@"Menlo-Bold" size:11.5f] ?: [UIFont boldSystemFontOfSize:11.5f];
+    UIColor *rssColor = [self hudColorForRSSMB:rssMB];
+
+    NSString *rssStr = [NSString stringWithFormat:@"%.1f MB RSS", rssMB];
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] init];
+    if (prefix.length > 0) {
+        [attr appendAttributedString:[[NSAttributedString alloc] initWithString:prefix
+                                                                     attributes:@{
+            NSFontAttributeName: baseFont,
+            NSForegroundColorAttributeName: self.theme.primaryOnGlassColor
+        }]];
+    }
+    [attr appendAttributedString:[[NSAttributedString alloc] initWithString:rssStr
+                                                                 attributes:@{
+        NSFontAttributeName: rssFont,
+        NSForegroundColorAttributeName: rssColor
+    }]];
+    self.hudLabel.attributedText = attr;
 }
 
 - (void)refreshStatsHUD {
@@ -1134,68 +1419,119 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
     if (self.sessionManager.isStreaming) {
         NSString *protoName = [NSString stringWithUTF8String:k93_desk_protocol_name(st.protocol)];
-        NSString *modeTag = st.is_still_444 ? @"4:4:4" : (st.using_h264 ? @"H.264" : @"RGBA");
+        BOOL is444 = self.sessionManager.isStill444Active || st.is_still_444;
+        NSString *modeTag = is444 ? @"4:4:4" : (st.using_h264 ? @"H.264" : @"FAST");
         self.hudModeBadge.text = [NSString stringWithFormat:@"%@ %@", protoName, modeTag];
         self.hudModeBadge.level = K93SemanticLevelSuccess;
         double mbps = (double)st.bitrate_kbps / 1000.0;
-        self.hudLabel.text = [NSString stringWithFormat:@"%.0f fps | %.1f Mbps | %.0f ms | %.1f MB RSS",
-                              st.fps, mbps, st.rtt_ms, rssMB];
+        NSString *rttStr = (st.rtt_ms > 0.0f && st.rtt_ms < 10.0f)
+            ? [NSString stringWithFormat:@"%.1f ms", st.rtt_ms]
+            : [NSString stringWithFormat:@"%.0f ms", st.rtt_ms];
+        NSString *prefix = [NSString stringWithFormat:@"%.0f fps | %.1f Mbps | %@ | ",
+                            st.fps, mbps, rttStr];
+        [self setHUDPrefix:prefix rssMB:rssMB];
     } else if (self.sessionManager.isConnecting) {
         NSString *protoName = [NSString stringWithUTF8String:k93_desk_protocol_name(self.sessionManager.activeProtocol)];
         self.hudModeBadge.text = [NSString stringWithFormat:@"%@ CONNECTING", protoName];
         self.hudModeBadge.level = K93SemanticLevelInfo;
-        self.hudLabel.text = [NSString stringWithFormat:@"Handshaking... | %.1f MB RSS", rssMB];
+        [self setHUDPrefix:@"Handshaking... | " rssMB:rssMB];
     } else if (self.syntheticPatternActive) {
         self.hudModeBadge.text = @"LOCAL TEST 4:4:4";
         self.hudModeBadge.level = K93SemanticLevelInfo;
-        self.hudLabel.text = [NSString stringWithFormat:@"Local GPU Pattern | 1024x768 1:1 | %.1f MB RSS", rssMB];
+        [self setHUDPrefix:@"Local GPU Pattern | 1024x768 1:1 | " rssMB:rssMB];
     } else if (self.sessionManager.connectionState == K93_DESK_STATE_ERROR ||
                self.sessionManager.lastErrorMessage.length > 0) {
         self.hudModeBadge.text = @"ERROR";
         self.hudModeBadge.level = K93SemanticLevelDanger;
-        self.hudLabel.text = [NSString stringWithFormat:@"Disconnected | %.1f MB RSS", rssMB];
+        [self setHUDPrefix:@"Disconnected | " rssMB:rssMB];
     } else {
         self.hudModeBadge.text = @"STANDBY";
         self.hudModeBadge.level = K93SemanticLevelNeutral;
-        self.hudLabel.text = [NSString stringWithFormat:@"0 fps | 0.0 Mbps | 0 ms | %.1f MB RSS", rssMB];
+        [self setHUDPrefix:@"0 fps | 0.0 Mbps | 0 ms | " rssMB:rssMB];
     }
     [self.hudModeBadge applyTheme:self.theme];
+    [self updateStill444ToolbarBadge];
     [self.view setNeedsLayout];
 }
 
 #pragma mark - Coordinate Mapping & Multi-Touch Gestures
 
-- (CGPoint)desktopPointFromViewPoint:(CGPoint)pt {
-    CGRect b = self.stageView.bounds;
-    CGFloat vw = MAX(1.0f, CGRectGetWidth(b));
-    CGFloat vh = MAX(1.0f, CGRectGetHeight(b));
-    CGFloat nx = (pt.x / vw) * 2.0f - 1.0f;
-    CGFloat ny = 1.0f - (pt.y / vh) * 2.0f;
+- (CGRect)currentRenderedContentRectInStage {
+    CGRect stageBounds = self.stageView.bounds;
+    CGFloat vw = CGRectGetWidth(stageBounds);
+    CGFloat vh = CGRectGetHeight(stageBounds);
+    if (vw < 1.0f || vh < 1.0f) {
+        return stageBounds;
+    }
+
+    if (self.showingGLES444Surface &&
+        self.framebufferView != nil &&
+        self.framebufferView.renderer.framebufferWidth > 0 &&
+        self.framebufferView.renderer.framebufferHeight > 0) {
+        CGRect glRect = [self.framebufferView renderedContentRect];
+        if (CGRectGetWidth(glRect) >= 1.0f && CGRectGetHeight(glRect) >= 1.0f) {
+            return [self.stageView convertRect:glRect fromView:self.framebufferView];
+        }
+    }
+
+    /* Exact aspect-fit + zoom + pan calculation matching AVLayerVideoGravityResizeAspect & GLES renderer */
+    CGFloat dw = (CGFloat)(self.remoteWidth ? self.remoteWidth : K93_DESK_DEFAULT_WIDTH);
+    CGFloat dh = (CGFloat)(self.remoteHeight ? self.remoteHeight : K93_DESK_DEFAULT_HEIGHT);
+    CGFloat vpAspect = vw / vh;
+    CGFloat fbAspect = dw / dh;
+    CGFloat sx = 1.0f;
+    CGFloat sy = 1.0f;
+    if (fbAspect > vpAspect) {
+        sy = vpAspect / fbAspect;
+    } else {
+        sx = fbAspect / vpAspect;
+    }
     CGFloat z = MAX(1.0f, self.currentZoomScale);
-    nx = (nx - self.currentPanOffset.x) / z;
-    ny = (ny - self.currentPanOffset.y) / z;
-    CGFloat u = (nx + 1.0f) * 0.5f;
-    CGFloat v = (1.0f - ny) * 0.5f;
+    sx *= z;
+    sy *= z;
+
+    CGFloat cw = sx * vw;
+    CGFloat ch = sy * vh;
+    CGFloat cx = CGRectGetMidX(stageBounds) + self.currentPanOffset.x * vw * 0.5f;
+    CGFloat cy = CGRectGetMidY(stageBounds) - self.currentPanOffset.y * vh * 0.5f;
+    return CGRectMake(cx - cw * 0.5f, cy - ch * 0.5f, cw, ch);
+}
+
+- (CGPoint)desktopPointFromViewPoint:(CGPoint)pt {
+    CGRect contentRect = [self currentRenderedContentRectInStage];
+    CGFloat cw = MAX(1.0f, CGRectGetWidth(contentRect));
+    CGFloat ch = MAX(1.0f, CGRectGetHeight(contentRect));
+    CGFloat u = (pt.x - CGRectGetMinX(contentRect)) / cw;
+    CGFloat v = (pt.y - CGRectGetMinY(contentRect)) / ch;
     if (u < 0.0f) u = 0.0f;
     if (u > 1.0f) u = 1.0f;
     if (v < 0.0f) v = 0.0f;
     if (v > 1.0f) v = 1.0f;
     uint16_t dw = self.remoteWidth ? self.remoteWidth : K93_DESK_DEFAULT_WIDTH;
     uint16_t dh = self.remoteHeight ? self.remoteHeight : K93_DESK_DEFAULT_HEIGHT;
-    return CGPointMake(floorf((float)(u * (CGFloat)dw)), floorf((float)(v * (CGFloat)dh)));
+    CGFloat maxX = (dw > 1u) ? (CGFloat)(dw - 1u) : 0.0f;
+    CGFloat maxY = (dh > 1u) ? (CGFloat)(dh - 1u) : 0.0f;
+    CGFloat dx = floorf((float)(u * (CGFloat)dw));
+    CGFloat dy = floorf((float)(v * (CGFloat)dh));
+    if (dx < 0.0f) dx = 0.0f;
+    if (dx > maxX) dx = maxX;
+    if (dy < 0.0f) dy = 0.0f;
+    if (dy > maxY) dy = maxY;
+    return CGPointMake(dx, dy);
 }
 
 - (CGPoint)viewPointFromDesktopPoint:(CGPoint)dpt {
-    CGRect b = self.stageView.bounds;
-    CGFloat vw = MAX(1.0f, CGRectGetWidth(b));
-    CGFloat vh = MAX(1.0f, CGRectGetHeight(b));
+    CGRect contentRect = [self currentRenderedContentRectInStage];
     uint16_t dw = self.remoteWidth ? self.remoteWidth : K93_DESK_DEFAULT_WIDTH;
     uint16_t dh = self.remoteHeight ? self.remoteHeight : K93_DESK_DEFAULT_HEIGHT;
-    CGFloat u = dpt.x / (CGFloat)dw;
-    CGFloat v = dpt.y / (CGFloat)dh;
-    CGFloat nx = (u * 2.0f - 1.0f) * self.currentZoomScale + self.currentPanOffset.x;
-    CGFloat ny = (1.0f - v * 2.0f) * self.currentZoomScale + self.currentPanOffset.y;
-    return CGPointMake((nx + 1.0f) * 0.5f * vw, (1.0f - ny) * 0.5f * vh);
+    CGFloat u = (dw > 0u) ? (dpt.x / (CGFloat)dw) : 0.0f;
+    CGFloat v = (dh > 0u) ? (dpt.y / (CGFloat)dh) : 0.0f;
+    if (u < 0.0f) u = 0.0f;
+    if (u > 1.0f) u = 1.0f;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    return CGPointMake(CGRectGetMinX(contentRect) + u * CGRectGetWidth(contentRect),
+                       CGRectGetMinY(contentRect) + v * CGRectGetHeight(contentRect));
 }
 
 - (void)sendPointerMoveAbs:(CGPoint)dpt buttonMask:(uint8_t)mask {
@@ -1333,11 +1669,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     int16_t wx = (int16_t)rwx;
     if (wx == 0 && wy == 0) return;
 
+    CGPoint dpt = self.trackpadMode
+        ? self.virtualCursor
+        : [self desktopPointFromViewPoint:[gr locationInView:self.stageView]];
+
     K93DeskInputEvent ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = K93_DESK_INPUT_POINTER_WHEEL;
-    ev.x = (int32_t)self.virtualCursor.x;
-    ev.y = (int32_t)self.virtualCursor.y;
+    ev.x = (int32_t)dpt.x;
+    ev.y = (int32_t)dpt.y;
     ev.desktop_width = self.remoteWidth ? self.remoteWidth : K93_DESK_DEFAULT_WIDTH;
     ev.desktop_height = self.remoteHeight ? self.remoteHeight : K93_DESK_DEFAULT_HEIGHT;
     ev.wheel_x = wx;
@@ -1460,20 +1800,54 @@ replacementString:(NSString *)string {
     return NO;
 }
 
+- (void)textFieldDidEndEditing:(UITextField *)textField {
+    if (textField == self.hiddenTextField) {
+        self.keyboardOverlapHeight = 0.0f;
+        if (self.virtualKeyboardVisible) {
+            [self setVirtualKeyboardVisible:NO animated:NO];
+        } else if (self.isViewLoaded) {
+            self.accessoryBar.hidden = YES;
+            self.accessoryBar.alpha = 0.0f;
+            self.accessoryBar.userInteractionEnabled = NO;
+            [self.view setNeedsLayout];
+        }
+    }
+}
+
+- (void)setVirtualKeyboardVisible:(BOOL)virtualKeyboardVisible {
+    _virtualKeyboardVisible = virtualKeyboardVisible;
+    if (self.isViewLoaded) {
+        self.accessoryBar.hidden = !virtualKeyboardVisible;
+        self.accessoryBar.alpha = virtualKeyboardVisible ? 1.0f : 0.0f;
+        self.accessoryBar.userInteractionEnabled = virtualKeyboardVisible;
+        if (!virtualKeyboardVisible) {
+            self.keyboardOverlapHeight = 0.0f;
+        }
+        [self.view setNeedsLayout];
+    }
+}
+
 - (void)setVirtualKeyboardVisible:(BOOL)visible animated:(BOOL)animated {
     (void)animated;
     self.virtualKeyboardVisible = visible;
-    self.accessoryBar.hidden = !visible;
     if (visible) {
         [self.hiddenTextField becomeFirstResponder];
     } else {
-        [self.hiddenTextField resignFirstResponder];
+        if ([self.hiddenTextField isFirstResponder]) {
+            [self.hiddenTextField resignFirstResponder];
+        }
         self.keyboardOverlapHeight = 0.0f;
-        if (self.view.window) {
+        self.accessoryBar.hidden = YES;
+        self.accessoryBar.alpha = 0.0f;
+        self.accessoryBar.userInteractionEnabled = NO;
+        if (self.view.window && !self.authPromptPresented) {
             [self becomeFirstResponder];
         }
     }
-    [self.view setNeedsLayout];
+    if (self.isViewLoaded) {
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+    }
 }
 
 #pragma mark - Toolbar Actions
@@ -1485,23 +1859,35 @@ replacementString:(NSString *)string {
 }
 
 - (void)handleStill444ToggleTapped {
-    BOOL target = !self.showingGLES444Surface;
     if (self.sessionManager.isStreaming) {
+        BOOL target = ![self isEffective444Active];
         NSError *err = nil;
         BOOL ok = [self.sessionManager toggleStill444Mode:target error:&err];
-        if (!ok && err && self.onSessionStateMessage) {
-            self.onSessionStateMessage(err.localizedDescription ?: @"4:4:4 toggle unavailable", @"warning");
-        } else {
-            self.showingGLES444Surface = target;
+        if (!ok) {
             if (self.onSessionStateMessage) {
-                self.onSessionStateMessage(target ? @"Crisp 4:4:4 Mode Active" : @"Hardware H.264 Motion Mode", @"code");
+                self.onSessionStateMessage(err.localizedDescription ?: @"4:4:4 toggle unavailable", @"warning");
+            }
+        } else {
+            _latestStats.is_still_444 = target ? true : false;
+            if (self.sessionManager.activeProtocol == K93_DESK_PROTO_VNC) {
+                self.showingGLES444Surface = YES;
+                if (self.onSessionStateMessage) {
+                    self.onSessionStateMessage(target ? @"4:4:4 Lossless Mode Active" : @"FAST Motion Mode (RGB565/JPEG)",
+                                               target ? @"code" : @"spark");
+                }
+            } else {
+                self.showingGLES444Surface = target || self.sessionManager.isUsingVNCCompanion;
+                if (self.onSessionStateMessage) {
+                    self.onSessionStateMessage(target ? @"4:4:4 Crisp Mode Active" : @"FAST H.264 Motion Mode",
+                                               target ? @"code" : @"spark");
+                }
             }
         }
     } else if (self.syntheticPatternActive) {
         self.showingGLES444Surface = YES;
         [self.framebufferView renderNow];
     } else if (self.onSessionStateMessage) {
-        self.onSessionStateMessage(@"Connect to a host first to toggle 4:4:4 mode", @"info");
+        self.onSessionStateMessage(@"Connect to a host first to toggle 4:4:4 / FAST mode", @"info");
     }
     [self updateVisualState];
     [self refreshStatsHUD];
@@ -1547,6 +1933,11 @@ replacementString:(NSString *)string {
     BOOL wasConnecting = self.sessionManager.isConnecting;
     self.syntheticPatternActive = NO;
     self.showingGLES444Surface = NO;
+    self.lastErrorWasTLSMismatch = NO;
+    self.lastTLSMismatchError = nil;
+    if (self.virtualKeyboardVisible) {
+        [self setVirtualKeyboardVisible:NO animated:NO];
+    }
     if (self.sessionManager.hasActiveSession) {
         [self.sessionManager disconnectActiveSession];
     }
@@ -1564,6 +1955,74 @@ replacementString:(NSString *)string {
     [self handleDisconnectTapped];
 }
 
+- (BOOL)disableTLSAndRetryLastHost:(NSError * _Nullable * _Nullable)outError {
+    K93DeskHostProfile lastProf;
+    memset(&lastProf, 0, sizeof(lastProf));
+    BOOL gotProf = [self.sessionManager getLastAttemptedProfile:&lastProf] ||
+                   [self.sessionManager getActiveProfile:&lastProf];
+    if (!gotProf) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:K93DeskErrorDomain
+                                            code:K93DeskErrorInvalidProfile
+                                        userInfo:@{ NSLocalizedDescriptionKey: @"No recent host profile to retry." }];
+        }
+        return NO;
+    }
+
+    lastProf.tls_enabled = false;
+
+    if (lastProf.id[0] != '\0') {
+        NSString *hostId = [NSString stringWithUTF8String:lastProf.id];
+        if (hostId.length > 0) {
+            if (self.onDisableTLSForHost) {
+                self.onDisableTLSForHost(hostId);
+            } else {
+                [[NSNotificationCenter defaultCenter] postNotificationName:K93DeskHostDidRequestDisableTLSNotification
+                                                                    object:self
+                                                                  userInfo:@{ K93DeskHostIdUserInfoKey: hostId }];
+            }
+        }
+    }
+
+    self.lastErrorWasTLSMismatch = NO;
+    self.lastTLSMismatchError = nil;
+    self.syntheticPatternActive = NO;
+    [self.sessionManager clearLastError];
+
+    NSError *err = nil;
+    BOOL ok = [self.sessionManager connectToHost:&lastProf error:&err];
+    k93_desk_canvas_secure_zero(&lastProf, sizeof(lastProf));
+
+    if (outError) {
+        *outError = err;
+    }
+
+    if (ok) {
+        if (self.onSessionStateMessage) {
+            self.onSessionStateMessage(@"TLS disabled on profile; reconnecting...", @"network");
+        }
+    } else if (!outError) {
+        if (k93_desk_canvas_error_needs_auth_prompt(err)) {
+            [self presentInteractiveAuthPromptForError:err];
+        } else if (err && self.isViewLoaded && self.view.window != nil) {
+            [K93AlertSheetController presentNoticeFrom:self
+                                                 title:@"Reconnect Failed"
+                                               message:(err.localizedDescription ?: @"Unable to reconnect without TLS")
+                                               okTitle:@"OK"
+                                                 theme:self.theme
+                                            completion:nil];
+        }
+    }
+
+    [self updateVisualState];
+    [self refreshStatsHUD];
+    return ok;
+}
+
+- (void)handleDisableTLSAndRetryTapped {
+    [self disableTLSAndRetryLastHost:nil];
+}
+
 - (void)handleRetryTapped {
     K93DeskHostProfile lastProf;
     if (![self.sessionManager getLastAttemptedProfile:&lastProf]) {
@@ -1572,18 +2031,28 @@ replacementString:(NSString *)string {
         }
         return;
     }
+    self.lastErrorWasTLSMismatch = NO;
+    self.lastTLSMismatchError = nil;
     self.syntheticPatternActive = NO;
     [self.sessionManager clearLastError];
     NSError *err = nil;
     BOOL ok = [self.sessionManager connectToHost:&lastProf error:&err];
     k93_desk_canvas_secure_zero(&lastProf, sizeof(lastProf));
     if (!ok) {
-        [K93AlertSheetController presentNoticeFrom:self
-                                             title:@"Retry Failed"
-                                           message:(err.localizedDescription ?: @"Unable to start remote session")
-                                           okTitle:@"OK"
-                                             theme:self.theme
-                                        completion:nil];
+        if (k93_desk_canvas_error_needs_auth_prompt(err)) {
+            [self presentInteractiveAuthPromptForError:err];
+        } else if (K93DeskErrorIsTLSMismatch(err)) {
+            self.lastErrorWasTLSMismatch = YES;
+            self.lastTLSMismatchError = err;
+            [self presentTLSMismatchPromptForError:err];
+        } else {
+            [K93AlertSheetController presentNoticeFrom:self
+                                                 title:@"Retry Failed"
+                                               message:(err.localizedDescription ?: @"Unable to start remote session")
+                                               okTitle:@"OK"
+                                                 theme:self.theme
+                                            completion:nil];
+        }
     }
     [self updateVisualState];
     [self refreshStatsHUD];
@@ -1598,6 +2067,8 @@ replacementString:(NSString *)string {
         }
         k93_desk_canvas_secure_zero(&lastProf, sizeof(lastProf));
     }
+    self.lastErrorWasTLSMismatch = NO;
+    self.lastTLSMismatchError = nil;
     [self.sessionManager clearLastError];
     [self updateVisualState];
     [self refreshStatsHUD];
@@ -1609,6 +2080,8 @@ replacementString:(NSString *)string {
 }
 
 - (void)handleBackToHostsTapped {
+    self.lastErrorWasTLSMismatch = NO;
+    self.lastTLSMismatchError = nil;
     [self.sessionManager clearLastError];
     [self updateVisualState];
     [self refreshStatsHUD];
@@ -1625,6 +2098,296 @@ replacementString:(NSString *)string {
 
 - (void)handleTestPatternTapped {
     [self renderSynthetic444TestPattern];
+}
+
+#pragma mark - Interactive Auth & Moonlight Pairing Prompts
+
+- (void)presentInteractiveAuthPromptForError:(NSError *)error {
+    if (!k93_desk_canvas_error_needs_auth_prompt(error)) {
+        return;
+    }
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf presentInteractiveAuthPromptForError:error];
+        });
+        return;
+    }
+    if (!self.isViewLoaded || self.view.window == nil) {
+        return;
+    }
+    UIViewController *presenter = self.parentViewController ?: self;
+    if (self.authPromptPresented || self.activeAuthPrompt != nil ||
+        presenter.presentedViewController != nil) {
+        return;
+    }
+
+    K93DeskHostProfile targetProf;
+    memset(&targetProf, 0, sizeof(targetProf));
+    BOOL gotProf = [self.sessionManager getActiveProfile:&targetProf] ||
+                   [self.sessionManager getLastAttemptedProfile:&targetProf];
+    if (!gotProf) {
+        return;
+    }
+
+    if (self.virtualKeyboardVisible) {
+        [self setVirtualKeyboardVisible:NO animated:NO];
+    }
+
+    NSString *hostName = (targetProf.name[0] != '\0')
+        ? [NSString stringWithUTF8String:targetProf.name]
+        : [NSString stringWithUTF8String:k93_desk_effective_host_address(&targetProf)];
+    if (hostName.length == 0) {
+        hostName = [NSString stringWithUTF8String:k93_desk_protocol_name(targetProf.protocol)];
+    }
+
+    __weak typeof(self) weakSelf = self;
+
+    if (error.code == K93DeskErrorPairingRequired) {
+        NSString *title = [NSString stringWithFormat:@"Pair %@", hostName];
+        NSString *banner = (error.localizedDescription.length > 0)
+            ? error.localizedDescription
+            : @"Enter the 4-digit pairing PIN shown on your Moonlight / Sunshine host.";
+        k93_desk_canvas_secure_zero(&targetProf, sizeof(targetProf));
+
+        self.authPromptPresented = YES;
+        K93CredentialsPromptSheet *sheet =
+            [K93CredentialsPromptSheet presentFrom:presenter
+                                             title:title
+                                       errorBanner:banner
+                                 showUsernameField:NO
+                                   initialUsername:nil
+                               passwordPlaceholder:@"4-Digit Pairing PIN"
+                                showRememberToggle:NO
+                                 rememberDefaultOn:NO
+                                      confirmTitle:@"Pair"
+                                             theme:self.theme
+                                          onSubmit:^(NSString *username, NSString *pin, BOOL remember) {
+            (void)username;
+            (void)remember;
+            K93DeskCanvasViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.authPromptPresented = NO;
+            strongSelf.activeAuthPrompt = nil;
+
+            NSString *trimmedPIN =
+                [pin stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                K93DeskCanvasViewController *s2 = weakSelf;
+                if (!s2) return;
+                NSError *pinErr = nil;
+                BOOL ok = [s2.sessionManager submitPairingPIN:trimmedPIN error:&pinErr];
+                if (!ok) {
+                    NSError *retryErr = [NSError errorWithDomain:K93DeskErrorDomain
+                                                            code:K93DeskErrorPairingRequired
+                                                        userInfo:@{
+                        NSLocalizedDescriptionKey: (pinErr.localizedDescription ?: @"Pairing PIN must be 4 numeric digits.")
+                    }];
+                    [s2 presentInteractiveAuthPromptForError:retryErr];
+                } else {
+                    if (s2.onSessionStateMessage) {
+                        s2.onSessionStateMessage(@"Pairing PIN submitted...", @"lock");
+                    }
+                    [s2 updateVisualState];
+                    [s2 refreshStatsHUD];
+                }
+            });
+        }
+                                          onCancel:^{
+            K93DeskCanvasViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.authPromptPresented = NO;
+            strongSelf.activeAuthPrompt = nil;
+            if (strongSelf.sessionManager.connectionState == K93_DESK_STATE_PAIRING) {
+                [strongSelf.sessionManager disconnectActiveSession];
+            }
+            [strongSelf updateVisualState];
+            [strongSelf refreshStatsHUD];
+        }];
+        sheet.passwordKeyboardType = UIKeyboardTypeNumberPad;
+        sheet.securePasswordEntry = NO;
+        self.activeAuthPrompt = sheet;
+        return;
+    }
+
+    K93DeskHostProfile retryTemplate = targetProf;
+    k93_desk_canvas_secure_zero(retryTemplate.credential_key, sizeof(retryTemplate.credential_key));
+    k93_desk_canvas_secure_zero(&targetProf, sizeof(targetProf));
+
+    NSString *hostId = (retryTemplate.id[0] != '\0') ? [NSString stringWithUTF8String:retryTemplate.id] : @"";
+    NSString *title = [NSString stringWithFormat:@"Credentials for %@", hostName];
+    NSString *banner = (error.localizedDescription.length > 0)
+        ? error.localizedDescription
+        : @"Authentication required. Enter credentials to retry.";
+
+    BOOL showUser = (retryTemplate.protocol != K93_DESK_PROTO_BEAM &&
+                     retryTemplate.protocol != K93_DESK_PROTO_MOONLIGHT);
+    NSString *initialUser = showUser ? [NSString stringWithUTF8String:retryTemplate.username] : nil;
+    NSString *userPlaceholder = @"Username";
+    NSString *passPlaceholder = @"Password";
+
+    if (retryTemplate.protocol == K93_DESK_PROTO_BEAM) {
+        passPlaceholder = @"K93Beam Auth Token";
+    } else if (retryTemplate.preset == K93_DESK_PRESET_MACOS_SCREEN_SHARING) {
+        userPlaceholder = @"macOS Short Username";
+        passPlaceholder = @"macOS Account Password";
+    } else if (retryTemplate.protocol == K93_DESK_PROTO_RDP) {
+        userPlaceholder = @"RDP Username";
+        passPlaceholder = @"RDP Password";
+    } else if (retryTemplate.protocol == K93_DESK_PROTO_RUSTDESK) {
+        userPlaceholder = @"Peer ID / Username";
+        passPlaceholder = @"RustDesk Session Password";
+    } else if (retryTemplate.protocol == K93_DESK_PROTO_VNC) {
+        userPlaceholder = @"Username (optional for VNCAuth)";
+        passPlaceholder = @"VNC Password";
+    }
+
+    BOOL canSave = (hostId.length > 0);
+    self.authPromptPresented = YES;
+    K93CredentialsPromptSheet *sheet =
+        [K93CredentialsPromptSheet presentFrom:presenter
+                                         title:title
+                                   errorBanner:banner
+                             showUsernameField:showUser
+                               initialUsername:initialUser
+                           passwordPlaceholder:passPlaceholder
+                            showRememberToggle:canSave
+                             rememberDefaultOn:canSave
+                                  confirmTitle:@"Connect"
+                                         theme:self.theme
+                                      onSubmit:^(NSString *username, NSString *password, BOOL remember) {
+        K93DeskCanvasViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.authPromptPresented = NO;
+        strongSelf.activeAuthPrompt = nil;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            K93DeskCanvasViewController *s2 = weakSelf;
+            if (!s2) return;
+            K93DeskHostProfile retryProf = retryTemplate;
+            NSString *trimmedUser =
+                [username stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (showUser) {
+                k93_desk_canvas_copy_nsstring(retryProf.username, sizeof(retryProf.username), trimmedUser);
+            }
+            if (password.length > 0) {
+                k93_desk_canvas_copy_nsstring(retryProf.credential_key, sizeof(retryProf.credential_key), password);
+            }
+            if (remember && canSave && s2.onSaveHostCredentials) {
+                s2.onSaveHostCredentials(hostId, showUser ? trimmedUser : nil, password);
+            }
+            s2.syntheticPatternActive = NO;
+            [s2.sessionManager clearLastError];
+            NSError *connErr = nil;
+            BOOL ok = [s2.sessionManager connectToHost:&retryProf error:&connErr];
+            k93_desk_canvas_secure_zero(&retryProf, sizeof(retryProf));
+            if (!ok && connErr) {
+                if (k93_desk_canvas_error_needs_auth_prompt(connErr)) {
+                    [s2 presentInteractiveAuthPromptForError:connErr];
+                } else {
+                    [K93AlertSheetController presentNoticeFrom:s2
+                                                         title:@"Connection Failed"
+                                                       message:(connErr.localizedDescription ?: @"Unable to start remote session")
+                                                       okTitle:@"OK"
+                                                         theme:s2.theme
+                                                    completion:nil];
+                }
+            }
+            [s2 updateVisualState];
+            [s2 refreshStatsHUD];
+        });
+    }
+                                      onCancel:^{
+        K93DeskCanvasViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.authPromptPresented = NO;
+        strongSelf.activeAuthPrompt = nil;
+    }];
+    sheet.usernamePlaceholder = userPlaceholder;
+    self.activeAuthPrompt = sheet;
+}
+
+- (void)presentTLSMismatchPromptForError:(NSError *)error {
+    if (!K93DeskErrorIsTLSMismatch(error)) {
+        return;
+    }
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf presentTLSMismatchPromptForError:error];
+        });
+        return;
+    }
+
+    self.syntheticPatternActive = NO;
+    self.showingGLES444Surface = NO;
+    self.lastErrorWasTLSMismatch = YES;
+    self.lastTLSMismatchError = error;
+    [self updateVisualState];
+
+    if (!self.isViewLoaded || self.view.window == nil) {
+        return;
+    }
+    UIViewController *presenter = self.parentViewController ?: self;
+    if (self.authPromptPresented || self.activeAuthPrompt != nil ||
+        presenter.presentedViewController != nil) {
+        return;
+    }
+
+    K93DeskHostProfile targetProf;
+    memset(&targetProf, 0, sizeof(targetProf));
+    BOOL gotProf = [self.sessionManager getLastAttemptedProfile:&targetProf] ||
+                   [self.sessionManager getActiveProfile:&targetProf];
+    if (!gotProf || !targetProf.tls_enabled) {
+        k93_desk_canvas_secure_zero(&targetProf, sizeof(targetProf));
+        return;
+    }
+
+    NSString *hostName = (targetProf.name[0] != '\0')
+        ? [NSString stringWithUTF8String:targetProf.name]
+        : [NSString stringWithUTF8String:k93_desk_effective_host_address(&targetProf)];
+    NSString *protoName = [NSString stringWithUTF8String:k93_desk_protocol_name(targetProf.protocol)];
+    k93_desk_canvas_secure_zero(&targetProf, sizeof(targetProf));
+
+    if (hostName.length == 0) {
+        hostName = protoName;
+    }
+    if (self.virtualKeyboardVisible) {
+        [self setVirtualKeyboardVisible:NO animated:NO];
+    }
+
+    NSString *detail = (error.localizedDescription.length > 0)
+        ? error.localizedDescription
+        : @"Server appears to be running plaintext open-LAN without TLS.";
+    NSString *msg = [NSString stringWithFormat:@"%@\n\nDisable TLS on this %@ host profile, save the change, and reconnect immediately?",
+                     detail, protoName];
+
+    self.authPromptPresented = YES;
+    __weak typeof(self) weakSelf = self;
+    K93AlertSheetController *sheet =
+        [K93AlertSheetController presentConfirmFrom:presenter
+                                              title:[NSString stringWithFormat:@"Disable TLS for %@?", hostName]
+                                            message:msg
+                                       confirmTitle:@"Disable TLS & Retry"
+                                        destructive:NO
+                                        cancelTitle:@"Keep TLS"
+                                              theme:self.theme
+                                          onConfirm:^{
+        K93DeskCanvasViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.authPromptPresented = NO;
+        strongSelf.activeAuthPrompt = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf disableTLSAndRetryLastHost:nil];
+        });
+    }];
+    sheet.onDismiss = ^{
+        K93DeskCanvasViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.authPromptPresented = NO;
+        strongSelf.activeAuthPrompt = nil;
+    };
+    self.activeAuthPrompt = sheet;
 }
 
 #pragma mark - K93DeskSessionManagerDelegate
@@ -1644,8 +2407,12 @@ replacementString:(NSString *)string {
             /* Never auto-show the synthetic test pattern while connecting. */
             strongSelf.syntheticPatternActive = NO;
             strongSelf.showingGLES444Surface = NO;
+            strongSelf.lastErrorWasTLSMismatch = NO;
+            strongSelf.lastTLSMismatchError = nil;
         } else if (state == K93_DESK_STATE_STREAMING) {
             strongSelf.syntheticPatternActive = NO;
+            strongSelf.lastErrorWasTLSMismatch = NO;
+            strongSelf.lastTLSMismatchError = nil;
             if (protocol == K93_DESK_PROTO_VNC) {
                 strongSelf.showingGLES444Surface = YES;
             }
@@ -1654,8 +2421,14 @@ replacementString:(NSString *)string {
             strongSelf.showingGLES444Surface = NO;
             [strongSelf.h264Decoder flush];
             [strongSelf.audioEngine stopAll];
+            if (strongSelf.virtualKeyboardVisible) {
+                [strongSelf setVirtualKeyboardVisible:NO animated:NO];
+            }
         } else if (state == K93_DESK_STATE_DISCONNECTED) {
             strongSelf.showingGLES444Surface = strongSelf.syntheticPatternActive;
+            if (strongSelf.virtualKeyboardVisible) {
+                [strongSelf setVirtualKeyboardVisible:NO animated:NO];
+            }
         }
         [strongSelf updateVisualState];
         [strongSelf refreshStatsHUD];
@@ -1669,17 +2442,36 @@ replacementString:(NSString *)string {
 - (void)sessionManager:(K93DeskSessionManager *)manager
      didEncounterError:(NSError *)error {
     (void)manager;
-    (void)error;
+    NSError *errCopy = error;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         K93DeskCanvasViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
-        strongSelf.syntheticPatternActive = NO;
-        strongSelf.showingGLES444Surface = NO;
-        [strongSelf.h264Decoder flush];
-        [strongSelf.audioEngine stopAll];
+        BOOL isLivePairing = (errCopy.code == K93DeskErrorPairingRequired &&
+                              strongSelf.sessionManager.connectionState == K93_DESK_STATE_PAIRING);
+        if (!isLivePairing) {
+            strongSelf.syntheticPatternActive = NO;
+            strongSelf.showingGLES444Surface = NO;
+            [strongSelf.h264Decoder flush];
+            [strongSelf.audioEngine stopAll];
+            if (strongSelf.virtualKeyboardVisible) {
+                [strongSelf setVirtualKeyboardVisible:NO animated:NO];
+            }
+        }
+        if (K93DeskErrorIsTLSMismatch(errCopy)) {
+            strongSelf.lastErrorWasTLSMismatch = YES;
+            strongSelf.lastTLSMismatchError = errCopy;
+        } else {
+            strongSelf.lastErrorWasTLSMismatch = NO;
+            strongSelf.lastTLSMismatchError = nil;
+        }
         [strongSelf updateVisualState];
         [strongSelf refreshStatsHUD];
+        if (k93_desk_canvas_error_needs_auth_prompt(errCopy)) {
+            [strongSelf presentInteractiveAuthPromptForError:errCopy];
+        } else if (K93DeskErrorIsTLSMismatch(errCopy)) {
+            [strongSelf presentTLSMismatchPromptForError:errCopy];
+        }
     });
 }
 
@@ -1719,51 +2511,108 @@ replacementString:(NSString *)string {
     });
 }
 
+- (void)scheduleCoalescedGLESPresentForTargetSeq:(int32_t)targetSeq
+                                        fbWidth:(uint16_t)fbw
+                                       fbHeight:(uint16_t)fbh
+                                       glFormat:(K93GLESPixelFormat)glFmt
+                                     deferCount:(int)deferCount {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            K93DeskCanvasViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+
+            int32_t curSeq = __sync_add_and_fetch(&strongSelf->_presentRequestSeq, 0);
+            BOOL moreQueuedBehindUs = (curSeq != targetSeq);
+            BOOL shouldDrawNow = (!moreQueuedBehindUs || deferCount >= 2);
+
+            if (shouldDrawNow &&
+                strongSelf.framebufferView.glesContext &&
+                !strongSelf.framebufferView.glesContext.backgrounded &&
+                strongSelf.framebufferView.renderer.textureID != 0) {
+                strongSelf.glesConfigured = YES;
+                strongSelf.configuredGLFormat = glFmt;
+                NSInteger curTexW = strongSelf.framebufferView.renderer.framebufferWidth;
+                NSInteger curTexH = strongSelf.framebufferView.renderer.framebufferHeight;
+                uint16_t effW = (curTexW >= (NSInteger)K93_DESK_MIN_FRAME_WIDTH &&
+                                 curTexW <= (NSInteger)K93_DESK_MAX_FRAME_WIDTH)
+                    ? (uint16_t)curTexW : fbw;
+                uint16_t effH = (curTexH >= (NSInteger)K93_DESK_MIN_FRAME_HEIGHT &&
+                                 curTexH <= (NSInteger)K93_DESK_MAX_FRAME_HEIGHT)
+                    ? (uint16_t)curTexH : fbh;
+                if (effW >= K93_DESK_MIN_FRAME_WIDTH && effH >= K93_DESK_MIN_FRAME_HEIGHT) {
+                    strongSelf.remoteWidth = effW;
+                    strongSelf.remoteHeight = effH;
+                }
+                BOOL wasShowing = strongSelf.showingGLES444Surface;
+                /* Skip redundant second GPU swap if the backend already presented this upload. */
+                if (strongSelf.framebufferView.renderer.hasPendingContent || !wasShowing) {
+                    [strongSelf.framebufferView renderNow];
+                }
+                if (!wasShowing) {
+                    strongSelf.showingGLES444Surface = YES;
+                    [strongSelf updateVisualState];
+                }
+            }
+
+            if (moreQueuedBehindUs) {
+                /* Re-enqueue trailing present strictly FIFO-after all newly queued uploads. */
+                [strongSelf scheduleCoalescedGLESPresentForTargetSeq:curSeq
+                                                             fbWidth:fbw
+                                                            fbHeight:fbh
+                                                            glFormat:glFmt
+                                                          deferCount:(shouldDrawNow ? 0 : deferCount + 1)];
+                return;
+            }
+
+            __sync_lock_release(&strongSelf->_presentScheduled);
+            int32_t postSeq = __sync_add_and_fetch(&strongSelf->_presentRequestSeq, 0);
+            if (postSeq != curSeq &&
+                __sync_lock_test_and_set(&strongSelf->_presentScheduled, 1) == 0) {
+                [strongSelf scheduleCoalescedGLESPresentForTargetSeq:postSeq
+                                                             fbWidth:fbw
+                                                            fbHeight:fbh
+                                                            glFormat:glFmt
+                                                          deferCount:0];
+            }
+        }
+    });
+}
+
 - (void)sessionManager:(K93DeskSessionManager *)manager
    didReceiveDirtyRect:(const K93DeskDirtyRect *)rect {
     if (!rect || !rect->pixels || rect->width == 0 || rect->height == 0) return;
     uint16_t fbw = rect->fb_width ? rect->fb_width : K93_DESK_DEFAULT_WIDTH;
     uint16_t fbh = rect->fb_height ? rect->fb_height : K93_DESK_DEFAULT_HEIGHT;
-    K93GLESPixelFormat glFmt = (rect->pixel_format == K93_DESK_PIXFMT_BGRA8)
-        ? K93GLESPixelFormatBGRA8 : K93GLESPixelFormatRGBA8;
+    K93GLESPixelFormat glFmt = K93GLESPixelFormatRGBA8;
+    size_t bpp = 4u;
+    if (rect->pixel_format == K93_DESK_PIXFMT_BGRA8) {
+        glFmt = K93GLESPixelFormatBGRA8;
+    } else if (rect->pixel_format == K93_DESK_PIXFMT_RGB565) {
+        glFmt = K93GLESPixelFormatRGB565;
+        bpp = 2u;
+    }
 
     /*
      * When self.framebufferView.renderer is already attached directly to the active
      * backend, the backend performs the bounded texture upload on the main queue.
-     * Coalesce a lightweight present call here so we never double-copy or double-upload.
+     * Schedule a trailing-edge present guaranteed to run FIFO-after every upload in
+     * a burst, without double-copying or double-presenting.
      */
     if (manager.framebufferRenderer == self.framebufferView.renderer) {
-        if (__sync_lock_test_and_set(&_presentScheduled, 1) != 0) {
-            return;
+        int32_t seq = __sync_add_and_fetch(&_presentRequestSeq, 1);
+        if (__sync_lock_test_and_set(&_presentScheduled, 1) == 0) {
+            [self scheduleCoalescedGLESPresentForTargetSeq:seq
+                                                   fbWidth:fbw
+                                                  fbHeight:fbh
+                                                  glFormat:glFmt
+                                                deferCount:0];
         }
-        __weak typeof(self) weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            K93DeskCanvasViewController *strongSelf = weakSelf;
-            if (!strongSelf) return;
-            __sync_lock_release(&strongSelf->_presentScheduled);
-            if (!strongSelf.framebufferView.glesContext ||
-                strongSelf.framebufferView.glesContext.backgrounded) {
-                return;
-            }
-            if (strongSelf.framebufferView.renderer.textureID != 0) {
-                strongSelf.glesConfigured = YES;
-                strongSelf.configuredGLFormat = glFmt;
-                if (fbw >= K93_DESK_MIN_FRAME_WIDTH && fbh >= K93_DESK_MIN_FRAME_HEIGHT) {
-                    strongSelf.remoteWidth = fbw;
-                    strongSelf.remoteHeight = fbh;
-                }
-                [strongSelf.framebufferView renderNow];
-                if (!strongSelf.showingGLES444Surface) {
-                    strongSelf.showingGLES444Surface = YES;
-                    [strongSelf updateVisualState];
-                }
-            }
-        });
         return;
     }
 
     /* Fallback path when no renderer was attached directly to the backend. */
-    size_t rowBytes = (size_t)rect->width * 4u;
+    size_t rowBytes = (size_t)rect->width * bpp;
     size_t stride = rect->stride_bytes >= rowBytes ? rect->stride_bytes : rowBytes;
     if (stride > 65536u || rect->height > K93_DESK_MAX_FRAME_HEIGHT) return;
     size_t copyLen = stride * (size_t)rect->height;
@@ -1832,6 +2681,11 @@ replacementString:(NSString *)string {
         K93DeskCanvasViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf->_latestStats = copy;
+        if (copy.video_width >= K93_DESK_MIN_FRAME_WIDTH &&
+            copy.video_height >= K93_DESK_MIN_FRAME_HEIGHT) {
+            strongSelf.remoteWidth = copy.video_width;
+            strongSelf.remoteHeight = copy.video_height;
+        }
         [strongSelf refreshStatsHUD];
     });
 }
@@ -1843,7 +2697,12 @@ replacementString:(NSString *)string {
     dispatch_async(dispatch_get_main_queue(), ^{
         K93DeskCanvasViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
-        strongSelf.showingGLES444Surface = enabled;
+        strongSelf->_latestStats.is_still_444 = enabled ? true : false;
+        if (strongSelf.sessionManager.activeProtocol == K93_DESK_PROTO_VNC) {
+            strongSelf.showingGLES444Surface = YES;
+        } else {
+            strongSelf.showingGLES444Surface = enabled || strongSelf.sessionManager.isUsingVNCCompanion;
+        }
         [strongSelf updateVisualState];
         [strongSelf refreshStatsHUD];
     });

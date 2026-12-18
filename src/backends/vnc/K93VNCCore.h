@@ -1,18 +1,23 @@
 /*
  * K93VNCCore.h
- * K93Desk v1.1.0 - Pure C99 RFB 3.8 / 3.889 (VNC & Apple ARD) Client Engine (MIT License)
+ * K93Desk v1.3.0 - Pure C99 RFB 3.8 / 3.889 (VNC & Apple ARD) Client Engine (MIT License)
  *
  * Supports:
  * - RFB 3.3 / 3.7 / 3.8 / 3.889 (macOS Screen Sharing) handshake over K93TLSStream
  * - Security types: None (1), VNCAuth DES (2, RFB bit-reversed key),
  *   VeNCrypt (19) TLSNone / TLSVnc / TLSPlain / X509None / X509Vnc / X509Plain
- *   via Mbed TLS 3.6.8 STARTTLS upgrade, and Apple Remote Desktop / ARD (30)
+ *   via shared K93ApplianceKit v2.0.0 STARTTLS (k93_stream_upgrade_tls) &
+ *   TLS-aware polling (k93_stream_wait_readable), and Apple Remote Desktop / ARD (30)
  *   Diffie-Hellman + MD5 + AES-128-ECB credential encryption
+ * - Dual Pixel Format Turbo Pipeline:
+ *     Fast Motion: 16-bit RGB565 (little-endian R5G6B5) + Tight JPEG / ZRLE / Hextile
+ *     Crisp 4:4:4: 32-bit RGBA8888 + lossless ZRLE / Hextile / Zlib / Tight / Raw
+ *     Optional 350ms automatic still-frame 4:4:4 refinement
  * - Encodings: Raw (0), CopyRect (1), RRE (2), Hextile (5), Zlib (6), Tight (7)
  *   (solid/basic/copy/palette/gradient/zlib/JPEG), ZRLE (16),
  *   DesktopSize (-223), ExtendedDesktopSize (-308)
- * - Input & Clipboard: KeyEvent (X11 keysyms), PointerEvent, ClientCutText /
- *   ServerCutText UTF-8 clipboard, SetDesktopSize
+ * - Input & Clipboard: KeyEvent (X11/macOS keysyms + modifier wrapping),
+ *   PointerEvent, ClientCutText / ServerCutText UTF-8 clipboard, SetDesktopSize
  *
  * Strict pure-C99, 32-bit armv7 overflow-safe, zero unbounded allocations.
  */
@@ -44,22 +49,24 @@ extern "C" {
 #define K93_VNC_MAX_RRE_SUBRECTS       262144u
 #define K93_VNC_MAX_EXT_SCREENS        16u
 #define K93_VNC_ARD_MAX_KEY_LEN        512u
-#define K93_VNC_DEFAULT_TIMEOUT_MS     10000u
+#define K93_VNC_DEFAULT_TIMEOUT_MS     5000u
+#define K93_VNC_DEFAULT_STILL_REFINE_MS 350u
 
 typedef enum K93VNCStatus {
-    K93_VNC_OK             =  0,
-    K93_VNC_ERR_INVALID    = -1,
-    K93_VNC_ERR_OOM        = -2,
-    K93_VNC_ERR_IO         = -3,
-    K93_VNC_ERR_TIMEOUT    = -4,
-    K93_VNC_ERR_CLOSED     = -5,
-    K93_VNC_ERR_PROTOCOL   = -6,
-    K93_VNC_ERR_UNSUPPORTED = -7,
-    K93_VNC_ERR_AUTH       = -8,
-    K93_VNC_ERR_TLS        = -9,
-    K93_VNC_ERR_BOUNDS     = -10,
-    K93_VNC_ERR_DECOMPRESS = -11,
-    K93_VNC_ERR_JPEG       = -12
+    K93_VNC_OK                 =  0,
+    K93_VNC_ERR_INVALID        = -1,
+    K93_VNC_ERR_OOM            = -2,
+    K93_VNC_ERR_IO             = -3,
+    K93_VNC_ERR_TIMEOUT        = -4,
+    K93_VNC_ERR_CLOSED         = -5,
+    K93_VNC_ERR_PROTOCOL       = -6,
+    K93_VNC_ERR_UNSUPPORTED    = -7,
+    K93_VNC_ERR_AUTH           = -8,
+    K93_VNC_ERR_TLS            = -9,
+    K93_VNC_ERR_BOUNDS         = -10,
+    K93_VNC_ERR_DECOMPRESS     = -11,
+    K93_VNC_ERR_JPEG           = -12,
+    K93_VNC_ERR_CREDS_REQUIRED = -13
 } K93VNCStatus;
 
 /* RFB Security Types (RFC 6143 + VeNCrypt + Apple Remote Desktop) */
@@ -93,9 +100,11 @@ typedef enum K93VNCEncoding {
     K93_VNC_ENC_TIGHT                 = 7,
     K93_VNC_ENC_ZRLE                  = 16,
     K93_VNC_ENC_COMPRESS_LEVEL_0      = -256,
+    K93_VNC_ENC_COMPRESS_LEVEL_1      = -255,
     K93_VNC_ENC_COMPRESS_LEVEL_6      = -250,
     K93_VNC_ENC_COMPRESS_LEVEL_9      = -247,
     K93_VNC_ENC_JPEG_QUALITY_0        = -32,
+    K93_VNC_ENC_JPEG_QUALITY_6        = -26,
     K93_VNC_ENC_JPEG_QUALITY_8        = -24,
     K93_VNC_ENC_JPEG_QUALITY_9        = -23,
     K93_VNC_ENC_DESKTOP_SIZE          = -223,
@@ -203,9 +212,12 @@ typedef struct K93VNCConfig {
     bool                   allow_self_signed;
     bool                   allow_plain_fallback;
     bool                   lossless_444;
-    uint8_t                compress_level;  /* 0..9, default 6 */
-    uint8_t                jpeg_quality;    /* 0..9, default 8 */
-    uint32_t               timeout_ms;      /* 0 -> K93_VNC_DEFAULT_TIMEOUT_MS */
+    bool                   auto_still_444_refine; /* Auto 350ms idle 4:4:4 refinement in fast mode */
+    uint32_t               still_refine_delay_ms; /* 0 -> K93_VNC_DEFAULT_STILL_REFINE_MS (350ms) */
+    bool                   is_macos_host;         /* Hint for macOS screensharingd keysyms */
+    uint8_t                compress_level;  /* 0..9, default 1 for fast motion */
+    uint8_t                jpeg_quality;    /* 0..9, default 6 for fast motion */
+    uint32_t               timeout_ms;      /* 0 -> K93_VNC_DEFAULT_TIMEOUT_MS (5000ms) */
     char                   pinned_cert_sha256_hex[K93_DESK_CERT_FP_HEX_MAX];
     k93_tls_fingerprint_cb fingerprint_cb;
     void                  *fingerprint_ctx;
@@ -252,8 +264,18 @@ int  k93_vnc_request_update(K93VNCClient *client,
  */
 int  k93_vnc_poll_message(K93VNCClient *client, uint32_t timeout_ms);
 
-/* Switches lossless 4:4:4 mode (re-sends SetEncodings + full refresh request). */
+/* Switches lossless 4:4:4 mode (re-sends SetPixelFormat + SetEncodings + full refresh). */
 int  k93_vnc_set_lossless_mode(K93VNCClient *client, bool lossless_444);
+
+/* Configures automatic still-frame 4:4:4 refinement delay (in ms) for Fast Motion mode. */
+int  k93_vnc_set_auto_still_refinement(K93VNCClient *client, bool enabled, uint32_t delay_ms);
+
+/*
+ * Advances automatic 350ms still-frame 4:4:4 refinement state machine.
+ * Pass `now_us == 0` to sample wall-clock time internally.
+ * Returns 1 if a lossless still refinement update was triggered, 0 if no-op, <0 on error.
+ */
+int  k93_vnc_tick_still_refinement(K93VNCClient *client, uint64_t now_us);
 
 /* Input & Control Messages */
 int  k93_vnc_send_key_event(K93VNCClient *client, uint32_t keysym, bool down);
@@ -269,17 +291,23 @@ int  k93_vnc_send_input_event(K93VNCClient *client, const K93DeskInputEvent *ev)
  * Inspection & Telemetry
  * ========================================================================= */
 
-uint16_t       k93_vnc_fb_width(const K93VNCClient *client);
-uint16_t       k93_vnc_fb_height(const K93VNCClient *client);
-const uint8_t *k93_vnc_fb_pixels(const K93VNCClient *client);
-const char    *k93_vnc_desktop_name(const K93VNCClient *client);
-uint32_t       k93_vnc_negotiated_security(const K93VNCClient *client);
-uint32_t       k93_vnc_negotiated_vencrypt_subtype(const K93VNCClient *client);
-bool           k93_vnc_is_tls_active(const K93VNCClient *client);
-bool           k93_vnc_is_connected(const K93VNCClient *client);
-bool           k93_vnc_supports_extended_desktop_size(const K93VNCClient *client);
-const char    *k93_vnc_last_error(const K93VNCClient *client);
-void           k93_vnc_get_stats(const K93VNCClient *client, K93DeskSessionStats *out_stats);
+uint16_t                  k93_vnc_fb_width(const K93VNCClient *client);
+uint16_t                  k93_vnc_fb_height(const K93VNCClient *client);
+const uint8_t            *k93_vnc_fb_pixels(const K93VNCClient *client);
+K93DeskPixelFormat        k93_vnc_fb_pixel_format(const K93VNCClient *client);
+uint8_t                   k93_vnc_fb_bpp_bytes(const K93VNCClient *client);
+const K93VNCPixelFormat  *k93_vnc_active_pixel_format(const K93VNCClient *client);
+const char               *k93_vnc_desktop_name(const K93VNCClient *client);
+uint32_t                  k93_vnc_negotiated_security(const K93VNCClient *client);
+uint32_t                  k93_vnc_negotiated_vencrypt_subtype(const K93VNCClient *client);
+bool                      k93_vnc_is_tls_active(const K93VNCClient *client);
+bool                      k93_vnc_is_connected(const K93VNCClient *client);
+bool                      k93_vnc_is_macos_server(const K93VNCClient *client);
+bool                      k93_vnc_is_update_in_flight(const K93VNCClient *client);
+bool                      k93_vnc_is_still_refined(const K93VNCClient *client);
+bool                      k93_vnc_supports_extended_desktop_size(const K93VNCClient *client);
+const char               *k93_vnc_last_error(const K93VNCClient *client);
+void                      k93_vnc_get_stats(const K93VNCClient *client, K93DeskSessionStats *out_stats);
 
 /* =========================================================================
  * Pure-C99 Crypto, Wire Codec & Input Helpers (Directly Unit-Testable)
@@ -353,6 +381,16 @@ void     k93_vnc_format_protocol_version(int server_major,
 void     k93_vnc_convert_pixel_to_rgba(const uint8_t *px,
                                        const K93VNCPixelFormat *pf,
                                        uint8_t out_rgba[4]);
+
+/* Packs 8-bit RGB channels into little-endian RGB565 (R5G6B5: R<<11 | G<<5 | B). */
+uint16_t k93_vnc_rgba_to_rgb565(uint8_t r, uint8_t g, uint8_t b);
+
+/* Converts a single encoded RFB pixel according to `pf` into 16-bit RGB565 (R5G6B5). */
+uint16_t k93_vnc_convert_pixel_to_rgb565(const uint8_t *px,
+                                         const K93VNCPixelFormat *pf);
+
+/* Maps a single K93DeskKeyModifier bit to X11/macOS keysym (macOS Super -> 0xFFE7 Meta_L). */
+uint32_t k93_vnc_modifier_to_keysym(uint8_t desk_mod_bit, bool macos_server);
 
 /* Decodes Tight 1..3 byte compact length integer. Returns 0 on success. */
 int      k93_vnc_decode_tight_length(const uint8_t *buf,

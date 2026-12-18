@@ -63,7 +63,7 @@ static void test_protocol_helpers_and_presets(void) {
     TEST_ASSERT(strcmp(k93_desk_effective_host_address(&fs), "192.0.2.99") == 0,
                 "non-USB returns configured host address");
 
-    /* macOS Screen Sharing preset v1.1.0 defaults (VNC 5900, ARD/plain allowed, 4:4:4 enabled) */
+    /* macOS Screen Sharing preset v1.2.0 defaults (VNC 5900, ARD/plain allowed, fast RGB565/Tight motion default) */
     K93DeskHostProfile mac_prof;
     k93_desk_host_profile_init_preset(&mac_prof, K93_DESK_PRESET_MACOS_SCREEN_SHARING);
     TEST_ASSERT(mac_prof.protocol == K93_DESK_PROTO_VNC,
@@ -72,10 +72,40 @@ static void test_protocol_helpers_and_presets(void) {
                 "macOS Screen Sharing preset defaults to port 5900");
     TEST_ASSERT(mac_prof.tls_enabled == false,
                 "macOS Screen Sharing preset sets tls_enabled=false for ARD/VNCAuth on 5900");
-    TEST_ASSERT(mac_prof.still_444_refinement == true,
-                "macOS Screen Sharing preset enables still_444_refinement");
+    TEST_ASSERT(mac_prof.still_444_refinement == false,
+                "macOS Screen Sharing preset defaults still_444_refinement=false (fast motion v1.2.0)");
     TEST_ASSERT(mac_prof.audio_enabled == false,
                 "macOS Screen Sharing preset disables audio");
+
+    /* K93Beam LAN preset v1.3.0 defaults (open-LAN TCP 49300, tls_enabled=false!) */
+    K93DeskHostProfile beam_prof;
+    k93_desk_host_profile_init_preset(&beam_prof, K93_DESK_PRESET_K93BEAM_LAN);
+    TEST_ASSERT(beam_prof.protocol == K93_DESK_PROTO_BEAM,
+                "K93Beam LAN preset uses K93Beam protocol");
+    TEST_ASSERT(beam_prof.port == K93_DESK_PORT_BEAM,
+                "K93Beam LAN preset defaults to port 49300");
+    TEST_ASSERT(beam_prof.tls_enabled == false,
+                "K93Beam LAN preset defaults tls_enabled=false for open-LAN k93beam-macos");
+    TEST_ASSERT(beam_prof.fps == K93_DESK_MAX_FPS && beam_prof.bitrate_kbps == 10000u,
+                "K93Beam LAN preset defaults 60 FPS and 10 Mbps");
+    TEST_ASSERT(k93_desk_preset_default_tls(K93_DESK_PRESET_K93BEAM_LAN) == false &&
+                k93_desk_preset_default_tls(K93_DESK_PRESET_MACOS_SCREEN_SHARING) == false &&
+                k93_desk_preset_default_tls(K93_DESK_PRESET_WINDOWS_RDP) == true &&
+                k93_desk_protocol_default_tls(K93_DESK_PROTO_BEAM) == false &&
+                k93_desk_protocol_default_tls(K93_DESK_PROTO_RDP) == true,
+                "protocol/preset default TLS helpers match v1.3.0 contract");
+    TEST_ASSERT(strcmp(K93_DESK_VERSION_STRING, "1.3.0") == 0 &&
+                K93_DESK_ERR_TLS_MISMATCH == 1013 &&
+                K93_DESK_ERR_STARTTLS_FAILED == 1014 &&
+                strcmp(k93_desk_error_code_name(K93_DESK_ERR_TLS_MISMATCH), "tls_mismatch") == 0 &&
+                strcmp(k93_desk_error_code_name(K93_DESK_ERR_STARTTLS_FAILED), "starttls_failed") == 0,
+                "v1.3.0 version and TLS mismatch/STARTTLS C99 error constants");
+
+    /* v1.2.0 pixel formats include RGB565 = 2 */
+    TEST_ASSERT(K93_DESK_PIXFMT_RGBA8 == 0 &&
+                K93_DESK_PIXFMT_BGRA8 == 1 &&
+                K93_DESK_PIXFMT_RGB565 == 2,
+                "K93DeskPixelFormat defines RGBA8=0, BGRA8=1, RGB565=2");
 
     /* Out-of-range preset safely falls back */
     K93DeskHostProfile fallback;
@@ -203,6 +233,53 @@ static void test_host_store_crud_and_persistence(void) {
     /* Clear store */
     k93_desk_host_store_clear(&st);
     TEST_ASSERT(k93_desk_host_store_count(&st) == 0u, "clear empties store");
+
+    /* Demo host detection & selective clear_demo_hosts (v1.2.0) */
+    TEST_ASSERT(!k93_desk_host_profile_is_demo(NULL), "is_demo(NULL) is false");
+    TEST_ASSERT(k93_desk_host_store_clear_demo_hosts(NULL) == 0u, "clear_demo_hosts(NULL) returns 0");
+
+    TEST_ASSERT(k93_desk_host_store_seed_defaults(&st) == 0, "re-seed defaults for demo clear test");
+    size_t demo_total = k93_desk_host_store_count(&st);
+    TEST_ASSERT(demo_total >= 5u, "seeded store has >= 5 demo hosts");
+
+    size_t detected_demos = 0u;
+    for (size_t i = 0u; i < demo_total; i++) {
+        K93DeskHostProfile p;
+        if (k93_desk_host_store_get(&st, i, &p) == 0 && k93_desk_host_profile_is_demo(&p)) {
+            detected_demos++;
+        }
+    }
+    TEST_ASSERT(detected_demos == demo_total, "all uncustomized seeded hosts detected as demo");
+
+    /* Customize one seeded host with username -> must NOT be stripped by clear_demo_hosts */
+    K93DeskHostProfile customized_demo;
+    TEST_ASSERT(k93_desk_host_store_get(&st, 0u, &customized_demo) == 0, "fetch first seeded host");
+    snprintf(customized_demo.username, sizeof(customized_demo.username), "owner");
+    TEST_ASSERT(!k93_desk_host_profile_is_demo(&customized_demo),
+                "seeded host with saved username is no longer treated as demo");
+    TEST_ASSERT(k93_desk_host_store_upsert(&st, &customized_demo, NULL, 0u) == 0,
+                "upsert customized seeded host");
+
+    /* Add a brand-new user host */
+    K93DeskHostProfile user_host;
+    k93_desk_host_profile_init_preset(&user_host, K93_DESK_PRESET_MACOS_SCREEN_SHARING);
+    snprintf(user_host.name, sizeof(user_host.name), "My Lab Mac");
+    snprintf(user_host.address, sizeof(user_host.address), "198.51.100.77");
+    char user_id[K93_DESK_HOST_ID_MAX];
+    TEST_ASSERT(!k93_desk_host_profile_is_demo(&user_host), "user host is not demo");
+    TEST_ASSERT(k93_desk_host_store_upsert(&st, &user_host, user_id, sizeof(user_id)) == 0,
+                "upsert user host alongside demo hosts");
+
+    size_t removed_demos = k93_desk_host_store_clear_demo_hosts(&st);
+    TEST_ASSERT(removed_demos == demo_total - 1u,
+                "clear_demo_hosts removes only uncustomized seeded demo hosts");
+    TEST_ASSERT(k93_desk_host_store_count(&st) == 2u,
+                "clear_demo_hosts preserves customized host and user-added host");
+    TEST_ASSERT(k93_desk_host_store_find(&st, user_id) != NULL &&
+                k93_desk_host_store_find(&st, customized_demo.id) != NULL,
+                "preserved user & customized hosts remain addressable by id");
+    TEST_ASSERT(k93_desk_host_store_clear_demo_hosts(&st) == 0u,
+                "second clear_demo_hosts is idempotent (0 removed)");
 }
 
 static void test_host_endpoint_sanitizer(void) {
@@ -369,6 +446,47 @@ static void test_host_endpoint_sanitizer(void) {
         TEST_ASSERT(found_residual == 0,
                     "clamp zeroes all residual bytes past NUL in profile.address");
     }
+
+    /* Tailscale CGNAT (100.64.0.0/10) & MagicDNS (.ts.net) across all 5 protocols */
+    {
+        struct {
+            const char        *raw;
+            const char        *want_host;
+            uint16_t           in_port;
+            uint16_t           want_port;
+            K93DeskHostPreset  preset;
+        } ts_cases[6] = {
+            { "100.64.0.10",                         "100.64.0.10",                5900u,  5900u,  K93_DESK_PRESET_MACOS_SCREEN_SHARING },
+            { "vnc://100.100.100.100:5901/",         "100.100.100.100",            5900u,  5901u,  K93_DESK_PRESET_WAYVNC },
+            { "rdp://workstation.example.ts.net/",   "workstation.example.ts.net", 3389u,  3389u,  K93_DESK_PRESET_WINDOWS_RDP },
+            { "moonlight://gpu.example.ts.net:47989","gpu.example.ts.net",         47989u, 47989u, K93_DESK_PRESET_VIBEPOLLO },
+            { "rustdesk://peer.example.ts.net:21118","peer.example.ts.net",        21116u, 21118u, K93_DESK_PRESET_SUBNETDESK },
+            { "k93beam://mac.example.ts.net:49300/", "mac.example.ts.net",         49300u, 49300u, K93_DESK_PRESET_K93BEAM_LAN }
+        };
+
+        K93DeskHostStore ts_store;
+        k93_desk_host_store_init(&ts_store);
+        for (size_t i = 0u; i < sizeof(ts_cases) / sizeof(ts_cases[0]); i++) {
+            uint16_t p = ts_cases[i].in_port;
+            TEST_ASSERT(k93_desk_sanitize_host_endpoint(ts_cases[i].raw, host, sizeof(host), &p) == 0 &&
+                        strcmp(host, ts_cases[i].want_host) == 0 &&
+                        p == ts_cases[i].want_port,
+                        "sanitize Tailscale 100.x.y.z / .ts.net endpoint");
+
+            K93DeskHostProfile prof;
+            k93_desk_host_profile_init_preset(&prof, ts_cases[i].preset);
+            snprintf(prof.name, sizeof(prof.name), "TS Host %u", (unsigned)i);
+            snprintf(prof.address, sizeof(prof.address), "%s", ts_cases[i].raw);
+            char assigned[K93_DESK_HOST_ID_MAX];
+            TEST_ASSERT(k93_desk_host_store_upsert(&ts_store, &prof, assigned, sizeof(assigned)) == 0,
+                        "upsert Tailscale host profile succeeds across all 5 protocols");
+            const K93DeskHostProfile *saved = k93_desk_host_store_find(&ts_store, assigned);
+            TEST_ASSERT(saved != NULL &&
+                        strcmp(saved->address, ts_cases[i].want_host) == 0 &&
+                        saved->port == ts_cases[i].want_port,
+                        "stored Tailscale host address & port exact");
+        }
+    }
 }
 
 static void test_wol_parse_build_and_loopback_udp(void) {
@@ -438,11 +556,171 @@ static void test_wol_parse_build_and_loopback_udp(void) {
     }
 }
 
+typedef struct MockSecretVault {
+    char id[4][K93_DESK_HOST_ID_MAX];
+    char val[4][K93_DESK_HOST_CRED_MAX];
+    size_t count;
+    int force_load_error;
+    size_t delete_calls;
+} MockSecretVault;
+
+static int mock_vault_store(void *ctx, const char *secret_id, const char *secret) {
+    MockSecretVault *v = (MockSecretVault *)ctx;
+    if (!v || !secret_id || !secret) return -1;
+    for (size_t i = 0u; i < v->count; i++) {
+        if (strcmp(v->id[i], secret_id) == 0) {
+            snprintf(v->val[i], sizeof(v->val[i]), "%s", secret);
+            return 0;
+        }
+    }
+    if (v->count >= 4u) return -1;
+    snprintf(v->id[v->count], sizeof(v->id[v->count]), "%s", secret_id);
+    snprintf(v->val[v->count], sizeof(v->val[v->count]), "%s", secret);
+    v->count++;
+    return 0;
+}
+
+static int mock_vault_load(void *ctx, const char *secret_id, char *out_buf, size_t out_cap) {
+    MockSecretVault *v = (MockSecretVault *)ctx;
+    if (!v || !secret_id || !out_buf || out_cap == 0u) return -1;
+    if (v->force_load_error) return -1;
+    for (size_t i = 0u; i < v->count; i++) {
+        if (strcmp(v->id[i], secret_id) == 0) {
+            snprintf(out_buf, out_cap, "%s", v->val[i]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int mock_vault_delete(void *ctx, const char *secret_id) {
+    MockSecretVault *v = (MockSecretVault *)ctx;
+    if (!v || !secret_id) return -1;
+    v->delete_calls++;
+    for (size_t i = 0u; i < v->count; i++) {
+        if (strcmp(v->id[i], secret_id) == 0) {
+            v->id[i][0] = '\0';
+            v->val[i][0] = '\0';
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void test_host_store_secret_refs_and_endpoint_lookup(void) {
+    char ref[128], extracted[64];
+    TEST_ASSERT(k93_desk_secret_ref_format("host-42", ref, sizeof(ref)) == 0 &&
+                k93_desk_credential_is_secret_ref(ref) &&
+                k93_desk_secret_ref_extract_id(ref, extracted, sizeof(extracted)) == 0 &&
+                strcmp(extracted, "host-42") == 0,
+                "secret ref format/detect/extract roundtrip");
+    TEST_ASSERT(!k93_desk_credential_is_secret_ref("plaintext-pass"),
+                "plaintext password is not misclassified as secret ref");
+
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/k93desk_core_sec_test_%d.json", (int)getpid());
+    unlink(path);
+
+    /* Save legacy plaintext JSON, then load with secret callbacks -> migrates & scrubs disk JSON */
+    K93DeskHostStore legacy;
+    k93_desk_host_store_init(&legacy);
+    K93DeskHostProfile p;
+    k93_desk_host_profile_init_preset(&p, K93_DESK_PRESET_MACOS_SCREEN_SHARING);
+    snprintf(p.name, sizeof(p.name), "Legacy Mac");
+    snprintf(p.address, sizeof(p.address), "192.0.2.201");
+    snprintf(p.username, sizeof(p.username), "user");
+    snprintf(p.credential_key, sizeof(p.credential_key), "LegacyC99Secret93!");
+    char assigned[K93_DESK_HOST_ID_MAX];
+    TEST_ASSERT(k93_desk_host_store_upsert(&legacy, &p, assigned, sizeof(assigned)) == 0,
+                "upsert legacy host for secret migration");
+    TEST_ASSERT(k93_desk_host_store_save_file(&legacy, path) == 0, "save legacy plaintext json");
+
+    MockSecretVault vault;
+    memset(&vault, 0, sizeof(vault));
+    K93DeskSecretCallbacks cbs = { &vault, mock_vault_store, mock_vault_load, mock_vault_delete };
+    K93DeskHostStore migrated;
+    size_t migrated_n = 0u;
+    TEST_ASSERT(k93_desk_host_store_load_file_with_secrets(&migrated, path, &cbs, &migrated_n) == 0 &&
+                migrated_n == 1u,
+                "load_file_with_secrets transparently migrates legacy plaintext secret");
+
+    const K93DeskHostProfile *mp = k93_desk_host_store_find(&migrated, assigned);
+    TEST_ASSERT(mp != NULL && strcmp(mp->credential_key, "LegacyC99Secret93!") == 0,
+                "migrated host remains hydrated in memory");
+
+    /* Verify raw JSON file on disk no longer contains plaintext secret */
+    FILE *fp = fopen(path, "rb");
+    TEST_ASSERT(fp != NULL, "reopen migrated json on disk");
+    if (fp) {
+        char buf[8192];
+        size_t n = fread(buf, 1u, sizeof(buf) - 1u, fp);
+        buf[n] = '\0';
+        fclose(fp);
+        TEST_ASSERT(strstr(buf, "LegacyC99Secret93!") == NULL,
+                    "scrubbed disk JSON contains zero plaintext password after migration");
+    }
+
+    /* Regression: transient Keychain/vault load error (-1) must NOT wipe stored secret on next save */
+    vault.force_load_error = 1;
+    vault.delete_calls = 0u;
+    K93DeskHostStore locked_load;
+    size_t locked_migrated = 0u;
+    TEST_ASSERT(k93_desk_host_store_load_file_with_secrets(&locked_load, path, &cbs, &locked_migrated) == 0 &&
+                locked_migrated == 0u,
+                "load_file_with_secrets succeeds gracefully when vault load fails transiently");
+    const K93DeskHostProfile *lp = k93_desk_host_store_find(&locked_load, assigned);
+    TEST_ASSERT(lp != NULL && lp->credential_key[0] == '\0',
+                "transient load error scrubs k93sec ref from live credential_key");
+    /* Edit unrelated field (TLS toggle) and save while vault is locked */
+    K93DeskHostProfile edited = *lp;
+    edited.tls_enabled = false;
+    TEST_ASSERT(k93_desk_host_store_upsert(&locked_load, &edited, NULL, 0u) == 0,
+                "upsert unrelated field while secret unresolved succeeds");
+    TEST_ASSERT(k93_desk_host_store_save_file_with_secrets(&locked_load, path, &cbs) == 0,
+                "save_file_with_secrets succeeds while secret unresolved");
+    TEST_ASSERT(vault.delete_calls == 0u,
+                "saving with unresolved secret MUST NOT call delete_secret");
+
+    /* Vault unlocks: reload must still hydrate the original secret intact */
+    vault.force_load_error = 0;
+    K93DeskHostStore recovered;
+    TEST_ASSERT(k93_desk_host_store_load_file_with_secrets(&recovered, path, &cbs, NULL) == 0,
+                "reload after vault recovery succeeds");
+    const K93DeskHostProfile *rp = k93_desk_host_store_find(&recovered, assigned);
+    TEST_ASSERT(rp != NULL && strcmp(rp->credential_key, "LegacyC99Secret93!") == 0 &&
+                !rp->tls_enabled,
+                "original stored secret survives transient lock + unrelated edit/save");
+
+    /* Explicit password clear after successful load DOES delete secret */
+    K93DeskHostProfile cleared = *rp;
+    cleared.credential_key[0] = '\0';
+    TEST_ASSERT(k93_desk_host_store_upsert(&recovered, &cleared, NULL, 0u) == 0,
+                "explicitly clear credential_key on hydrated host");
+    TEST_ASSERT(k93_desk_host_store_save_file_with_secrets(&recovered, path, &cbs) == 0 &&
+                vault.delete_calls == 1u,
+                "explicitly clearing hydrated secret calls delete_secret");
+
+    /* Endpoint lookup deduplication (case-insensitive) */
+    char matched_id[K93_DESK_HOST_ID_MAX];
+    TEST_ASSERT(k93_desk_host_store_find_by_endpoint(&migrated, K93_DESK_PROTO_VNC,
+                                                     "192.0.2.201", 5900u,
+                                                     matched_id, sizeof(matched_id)) == 0 &&
+                strcmp(matched_id, assigned) == 0,
+                "find_by_endpoint locates saved host for Bonjour dedup");
+    TEST_ASSERT(k93_desk_host_store_find_by_endpoint(&migrated, K93_DESK_PROTO_BEAM,
+                                                     "192.0.2.201", 49300u,
+                                                     matched_id, sizeof(matched_id)) != 0,
+                "find_by_endpoint distinguishes protocol/port");
+
+    unlink(path);
+}
+
 int main(void) {
     test_protocol_helpers_and_presets();
     test_host_store_crud_and_persistence();
     test_host_endpoint_sanitizer();
     test_wol_parse_build_and_loopback_udp();
+    test_host_store_secret_refs_and_endpoint_lookup();
 
     printf("test_desk_core: passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

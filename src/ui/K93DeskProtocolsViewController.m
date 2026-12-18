@@ -253,7 +253,7 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
         case K93_DESK_PROTO_RUSTDESK:
             return @"Self-Hosted hbbs/hbbr + Direct LAN TCP 21118 (H.264-only VideoFrame.h264s)";
         case K93_DESK_PROTO_BEAM:
-            return @"K93BM1 Wire Protocol: H.264 Motion + 250 ms Lossless Zlib 4:4:4 Still Tiles (Port 49300)";
+            return @"K93BM1 Wire Protocol: H.264 Motion + 4:4:4 Still Tiles (Port 49300, Open-LAN / Optional TLS)";
         default:
             return @"";
     }
@@ -577,20 +577,27 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
     CGFloat ctrlW = 132.0f;
     CGFloat labelW = MAX(120.0f, cardW - sPad * 2.0f - ctrlW - 12.0f);
 
-    NSArray<UILabel *> *btnLabels = @[self.resLabel, self.fpsLabel, self.bitrateLabel];
-    NSArray<UIButton *> *btns = @[self.resButton, self.fpsButton, self.bitrateButton];
-    for (NSUInteger i = 0; i < btnLabels.count; i++) {
-        btnLabels[i].frame = CGRectMake(sPad, sy, floorf((float)labelW), sRowH);
-        btns[i].frame = CGRectMake(floorf((float)(cardW - sPad - ctrlW)), sy + 4.0f, ctrlW, 34.0f);
+    UILabel *btnLabels[3] = { self.resLabel, self.fpsLabel, self.bitrateLabel };
+    UIButton *btns[3] = { self.resButton, self.fpsButton, self.bitrateButton };
+    for (size_t i = 0u; i < 3u; i++) {
+        if (btnLabels[i]) {
+            btnLabels[i].frame = CGRectMake(sPad, sy, floorf((float)labelW), sRowH);
+        }
+        if (btns[i]) {
+            btns[i].frame = CGRectMake(floorf((float)(cardW - sPad - ctrlW)), sy + 4.0f, ctrlW, 34.0f);
+        }
         sy += sRowH;
     }
 
-    NSArray<UILabel *> *swLabels = @[self.usbLabel, self.idleLabel, self.stillLabel, self.tofuLabel];
-    NSArray<UISwitch *> *sws = @[self.usbSwitch, self.idleSwitch, self.stillSwitch, self.tofuSwitch];
-    for (NSUInteger i = 0; i < swLabels.count; i++) {
+    UILabel *swLabels[4] = { self.usbLabel, self.idleLabel, self.stillLabel, self.tofuLabel };
+    UISwitch *sws[4] = { self.usbSwitch, self.idleSwitch, self.stillSwitch, self.tofuSwitch };
+    for (size_t i = 0u; i < 4u; i++) {
+        if (!sws[i]) continue;
         CGSize swSz = [sws[i] sizeThatFits:CGSizeZero];
         CGFloat swX = floorf((float)(cardW - sPad - swSz.width));
-        swLabels[i].frame = CGRectMake(sPad, sy, floorf((float)(swX - sPad - 12.0f)), sRowH);
+        if (swLabels[i]) {
+            swLabels[i].frame = CGRectMake(sPad, sy, floorf((float)(swX - sPad - 12.0f)), sRowH);
+        }
         sws[i].frame = CGRectMake(swX, floorf((float)(sy + (sRowH - swSz.height) * 0.5f)), swSz.width, swSz.height);
         sy += sRowH;
     }
@@ -637,25 +644,30 @@ static UIButton *k93_desk_proto_make_pill_button(NSString *title,
     self.logBodyLabel.textColor = theme.codeTextColor;
 
     UIImage *pill = [K93GlassAssetFactory pillImageForTheme:theme];
-    NSArray<UIButton *> *btns = @[self.resetDefaultsButton, self.resButton, self.fpsButton, self.bitrateButton];
-    NSArray<NSString *> *icons = @[@"refresh", @"fullscreen", @"video", @"sliders"];
-    for (NSUInteger i = 0; i < btns.count; i++) {
+    UIButton *btns[4] = { self.resetDefaultsButton, self.resButton, self.fpsButton, self.bitrateButton };
+    NSString *icons[4] = { @"refresh", @"fullscreen", @"video", @"sliders" };
+    for (size_t i = 0u; i < 4u; i++) {
+        if (!btns[i]) continue;
         [btns[i] setBackgroundImage:pill forState:UIControlStateNormal];
         [btns[i] setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
         [btns[i] setImage:[K93GlassAssetFactory vectorIconNamed:icons[i] size:14.0f color:theme.accentOnGlassColor]
                  forState:UIControlStateNormal];
     }
 
-    NSArray<UILabel *> *labels = @[
+    UILabel *labels[7] = {
         self.resLabel, self.fpsLabel, self.bitrateLabel,
         self.usbLabel, self.idleLabel, self.stillLabel, self.tofuLabel
-    ];
-    for (UILabel *l in labels) {
-        l.textColor = theme.primaryOnGlassColor;
+    };
+    for (size_t i = 0u; i < 7u; i++) {
+        if (labels[i]) {
+            labels[i].textColor = theme.primaryOnGlassColor;
+        }
     }
-    NSArray<UISwitch *> *sws = @[self.usbSwitch, self.idleSwitch, self.stillSwitch, self.tofuSwitch];
-    for (UISwitch *sw in sws) {
-        sw.onTintColor = theme.accentColor;
+    UISwitch *sws[4] = { self.usbSwitch, self.idleSwitch, self.stillSwitch, self.tofuSwitch };
+    for (size_t i = 0u; i < 4u; i++) {
+        if (sws[i]) {
+            sws[i].onTintColor = theme.accentColor;
+        }
     }
 
     [self refreshState];

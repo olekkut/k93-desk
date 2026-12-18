@@ -1,12 +1,14 @@
 /*
  * K93RustDeskBackend.m
- * K93Desk v1.1.0 - Objective-C ARC RustDesk / SubnetDesk H.264 Backend (<K93DeskBackend>)
+ * K93Desk v1.2.0 - Objective-C ARC RustDesk / SubnetDesk H.264 Backend (<K93DeskBackend>)
  *
  * Threading & Jetsam safety:
  * - All blocking TCP/UDP/Protobuf/crypto I/O runs strictly on one serial GCD
- *   worker queue (_ioQueue), woken immediately via a non-blocking self-pipe.
+ *   worker queue (_ioQueue) with per-iteration @autoreleasepool hygiene, woken
+ *   immediately via a non-blocking self-pipe.
  * - Incoming H.264 frames (VideoFrame.h264s = 10) feed directly into the shared
  *   K93H264Decoder (hardware Apple A5 VideoToolbox / AVSampleBufferDisplayLayer).
+ * - 60 Hz pointer-move coalescing with immediate flush before clicks/wheels/keys.
  * - Non-H.264 codecs (VP9, AV1, H.265, VP8, RGB, YUV) are rejected in C99 core
  *   so the Cortex-A9 never attempts software video decode.
  * - -disconnect interrupts sockets, joins _ioQueue synchronously, scrubs keys,
@@ -15,6 +17,7 @@
 
 #import "backends/rustdesk/K93RustDeskBackend.h"
 #import "backends/rustdesk/K93RustDeskCore.h"
+#import "core/K93DeskTelemetry.h"
 #import <K93ApplianceKit.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,7 +25,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define K93_RD_INPUT_QUEUE_CAP 128u
+#define K93_RD_INPUT_QUEUE_CAP   128u
+#define K93_RD_CONNECT_TIMEOUT_MS 5000u
+#define K93_RD_POLL_SLICE_MS     8u
+#define K93_RD_PTR_COALESCE_US   16000ULL
 
 static uint64_t k93RDBackendNowUs(void) {
     struct timeval tv;
@@ -41,15 +47,22 @@ static uint64_t k93RDBackendNowUs(void) {
     BOOL _stopRequested;
     uint64_t _sessionGen;
     BOOL _isWiredUSB;
+    BOOL _hadPassword;
     float _lastDecodeMs;
     uint64_t _framesDecoded;
     uint64_t _decodeErrors;
+    uint64_t _connectStartUs;
+    BOOL _firstFrameLogged;
+    K93RDCipherMode _cipherMode;
     K93DeskSessionStats _cachedStats;
 
-    /* Outbound commands drained exclusively on _ioQueue */
+    /* Outbound commands + 60 Hz pointer-move coalescer (drained exclusively on _ioQueue) */
     K93DeskInputEvent _inputRing[K93_RD_INPUT_QUEUE_CAP];
     uint32_t _inputHead;
     uint32_t _inputCount;
+    BOOL _hasPendingPointer;
+    K93DeskInputEvent _pendingPointer;
+    uint64_t _lastPointerEnqUs;
     BOOL _pendingKeyframe;
 
     __weak K93H264Decoder *_videoDecoder;
@@ -129,7 +142,7 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
 }
 
 - (void)dealloc {
-    [self disconnect];
+    [self disconnectFromDealloc:YES];
 }
 
 #pragma mark - Self-Pipe Wake Helpers
@@ -257,10 +270,31 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
 }
 
 - (void)emitErrorCode:(K93DeskErrorCode)code message:(NSString *)message {
-    NSError *err = [self makeErrorWithCode:code message:message];
+    NSString *msg = (message.length > 0) ? message : @"RustDesk error";
+    [_lock lock];
+    BOOL stopping = _stopRequested;
+    if (!stopping) {
+        _state = K93_DESK_STATE_ERROR;
+        _cachedStats.state = K93_DESK_STATE_ERROR;
+        snprintf(_cachedStats.status_message,
+                 sizeof(_cachedStats.status_message),
+                 "%s",
+                 msg.UTF8String ? msg.UTF8String : "Error");
+    }
+    [_lock unlock];
+    if (stopping) {
+        return;
+    }
+
+    NSError *err = [self makeErrorWithCode:code message:msg];
     id<K93DeskBackendDelegate> del = self.delegate;
     if (del && [del respondsToSelector:@selector(deskBackend:didEncounterError:)]) {
         [del deskBackend:self didEncounterError:err];
+    }
+    /* Re-read delegate: K93DeskSessionManager detaches after emitting ERROR + exact NSError. */
+    id<K93DeskBackendDelegate> delAfter = self.delegate;
+    if (delAfter && [delAfter respondsToSelector:@selector(deskBackend:didChangeState:message:)]) {
+        [delAfter deskBackend:self didChangeState:K93_DESK_STATE_ERROR message:msg];
     }
 }
 
@@ -271,14 +305,31 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
         return;
     }
 
+    BOOL emitFirstFrame = NO;
+    double firstFrameMs = 0.0;
     [_lock lock];
     BOOL stop = _stopRequested;
     K93H264Decoder *decoder = _videoDecoder;
     id<K93DeskBackendDelegate> del = _delegate;
+    if (!stop && !_firstFrameLogged) {
+        _firstFrameLogged = YES;
+        emitFirstFrame = YES;
+        uint64_t ffNow = k93RDBackendNowUs();
+        if (_connectStartUs > 0u && ffNow >= _connectStartUs) {
+            firstFrameMs = (double)(ffNow - _connectStartUs) / 1000.0;
+        }
+    }
     [_lock unlock];
 
     if (stop) {
         return;
+    }
+    if (emitFirstFrame) {
+        [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_FIRST_FRAME
+                                               protocol:K93_DESK_PROTO_RUSTDESK
+                                             durationMs:firstFrameMs
+                                                success:YES
+                                                 detail:@"h264s"];
     }
 
     if (decoder != nil) {
@@ -300,7 +351,9 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
         float ms = (t1 >= t0) ? (float)((double)(t1 - t0) / 1000.0) : 0.0f;
 
         [_lock lock];
-        _lastDecodeMs = ms;
+        _lastDecodeMs = (_lastDecodeMs <= 0.0f)
+            ? ms
+            : (_lastDecodeMs * 0.75f + ms * 0.25f);
         if (ok) {
             _framesDecoded++;
         } else {
@@ -358,6 +411,12 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
     NSString *msg = [NSString stringWithFormat:
         @"Rejected %@ video frame (iPad 2 Apple A5 requires H.264 only). Enable H.264 on host.",
         codecName];
+    [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:K93_DESK_PROTO_RUSTDESK
+                                                     errorCode:K93DeskErrorUnsupportedProtocol
+                                                       osErrno:0
+                                                         stage:@"codec_filter"
+                                                  serverReason:codecName
+                                                       message:msg];
     [self emitErrorCode:K93DeskErrorUnsupportedProtocol message:msg];
 }
 
@@ -392,7 +451,8 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
     snprintf(cfg.licence_key, sizeof(cfg.licence_key), "%s", profile->domain);
     cfg.disable_audio = !profile->audio_enabled;
     cfg.cipher_mode = profile->tls_enabled ? K93_RD_CIPHER_CHACHA20_POLY1305 : K93_RD_CIPHER_NONE;
-    cfg.timeout_ms = 10000u;
+    cfg.timeout_ms = K93_RD_CONNECT_TIMEOUT_MS;
+    BOOL hasPassword = (profile->credential_key[0] != '\0');
 
     if (profile->preset == K93_DESK_PRESET_RUSTDESK_OSS && profile->relay_host[0] != '\0') {
         cfg.mode = K93_RD_MODE_RENDEZVOUS_TCP;
@@ -420,6 +480,18 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
         : [NSString stringWithFormat:@"Connecting TCP to RustDesk %s:%u...",
            cfg.host, (unsigned)cfg.port];
 
+    if (profile->credential_key[0] != '\0') {
+        NSString *cred = [NSString stringWithUTF8String:profile->credential_key];
+        if (cred.length >= 3u) {
+            [[K93DeskTelemetry sharedTelemetry] registerEphemeralSecret:cred];
+        }
+    }
+    K93RDCipherMode cipherCopy = cfg.cipher_mode;
+    NSString *telHost = (cfg.mode == K93_RD_MODE_RENDEZVOUS_TCP)
+        ? [NSString stringWithUTF8String:cfg.rendezvous_host]
+        : [NSString stringWithUTF8String:cfg.host];
+    uint16_t telPort = (cfg.mode == K93_RD_MODE_RENDEZVOUS_TCP) ? cfg.rendezvous_port : cfg.port;
+
     K93RDClient *client = k93_rd_client_create(&cfg);
     k93_rd_backend_secure_zero(&cfg, sizeof(cfg));
     if (!client) {
@@ -436,39 +508,79 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
     _client = client;
     _stopRequested = NO;
     _isWiredUSB = profile->wired_usb_loopback ? YES : NO;
+    _hadPassword = hasPassword;
     _lastDecodeMs = 0.0f;
     _framesDecoded = 0u;
     _decodeErrors = 0u;
+    _connectStartUs = k93RDBackendNowUs();
+    _firstFrameLogged = NO;
+    _cipherMode = cipherCopy;
     _inputHead = 0u;
     _inputCount = 0u;
+    _hasPendingPointer = NO;
+    _lastPointerEnqUs = 0u;
+    memset(&_pendingPointer, 0, sizeof(_pendingPointer));
     _pendingKeyframe = NO;
     _sessionGen++;
     uint64_t myGen = _sessionGen;
     _state = K93_DESK_STATE_CONNECTING;
     [_lock unlock];
 
+    [[K93DeskTelemetry sharedTelemetry] recordConnectAttemptForProtocol:K93_DESK_PROTO_RUSTDESK
+                                                                 preset:profile->preset
+                                                                   host:telHost
+                                                                   port:telPort
+                                                             tlsEnabled:profile->tls_enabled ? YES : NO];
+
     [self transitionState:K93_DESK_STATE_CONNECTING message:connectMsg];
 
     __weak K93RustDeskBackend *weakSelf = self;
     dispatch_async(_ioQueue, ^{
-        K93RustDeskBackend *strongSelf = weakSelf;
-        if (!strongSelf) {
-            return;
+        @autoreleasepool {
+            K93RustDeskBackend *strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            [strongSelf runWorkerForGeneration:myGen];
         }
-        [strongSelf runWorkerForGeneration:myGen];
     });
     return YES;
+}
+
+- (void)enqueueInputLocked:(const K93DeskInputEvent *)event {
+    if (_inputCount >= K93_RD_INPUT_QUEUE_CAP) {
+        _inputHead = (_inputHead + 1u) % K93_RD_INPUT_QUEUE_CAP;
+        _inputCount--;
+    }
+    uint32_t tail = (_inputHead + _inputCount) % K93_RD_INPUT_QUEUE_CAP;
+    _inputRing[tail] = *event;
+    _inputCount++;
+}
+
+- (void)flushPendingPointerLocked:(uint64_t)nowUs {
+    if (!_hasPendingPointer) {
+        return;
+    }
+    [self enqueueInputLocked:&_pendingPointer];
+    _hasPendingPointer = NO;
+    _lastPointerEnqUs = nowUs;
 }
 
 - (void)flushOutboundCommandsOnIOQueue:(K93RDClient *)c {
     [self drainWakePipe];
 
+    uint64_t nowUs = k93RDBackendNowUs();
     for (;;) {
         K93DeskInputEvent ev;
         BOOL hasEv = NO;
         BOOL doKeyframe = NO;
 
         [_lock lock];
+        if (_hasPendingPointer &&
+            (_lastPointerEnqUs == 0u || nowUs < _lastPointerEnqUs ||
+             (nowUs - _lastPointerEnqUs) >= K93_RD_PTR_COALESCE_US)) {
+            [self flushPendingPointerLocked:nowUs];
+        }
         if (_pendingKeyframe) {
             doKeyframe = YES;
             _pendingKeyframe = NO;
@@ -499,12 +611,16 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
         return;
     }
 
+    uint64_t tConn0 = k93RDBackendNowUs();
     errno = 0;
     int rc = k93_rd_connect(c);
     int savedErrno = errno;
+    uint64_t tConn1 = k93RDBackendNowUs();
+    double connMs = (tConn1 >= tConn0) ? ((double)(tConn1 - tConn0) / 1000.0) : 0.0;
     if (rc != K93_RD_OK) {
         [_lock lock];
         BOOL stopped = (_stopRequested || _sessionGen != gen);
+        BOOL hadPwd = _hadPassword;
         [_lock unlock];
         if (!stopped) {
             const char *errCStr = k93_rd_last_error(c);
@@ -512,22 +628,48 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
                                 ? ([NSString stringWithUTF8String:errCStr] ?: @"RustDesk connection failed")
                                 : @"RustDesk connection failed";
             K93DeskErrorCode code = K93DeskErrorConnectionFailed;
+            NSString *errStage = @"connect";
             if (rc == K93_RD_ERR_AUTH) {
-                code = K93DeskErrorAuthFailed;
+                errStage = @"auth";
+                code = hadPwd ? K93DeskErrorAuthFailed : K93DeskErrorCredentialsRequired;
+                if (!hadPwd && [msg rangeOfString:@"password" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+                    msg = @"RustDesk host requires a password.";
+                }
             } else if (rc == K93_RD_ERR_TIMEOUT) {
                 code = K93DeskErrorTimeout;
                 if ([msg rangeOfString:@"timed out" options:NSCaseInsensitiveSearch].location == NSNotFound) {
                     msg = [NSString stringWithFormat:@"%@ (timed out)", msg];
                 }
             } else if (rc == K93_RD_ERR_CRYPTO) {
+                errStage = @"crypto";
                 code = K93DeskErrorTLSFailed;
+            } else if (rc == K93_RD_ERR_RENDEZVOUS) {
+                errStage = @"rendezvous";
+                if (savedErrno != 0 && savedErrno != EINPROGRESS) {
+                    msg = [NSString stringWithFormat:@"%@: %s", msg, strerror(savedErrno)];
+                }
+            } else if (rc == K93_RD_ERR_RELAY) {
+                errStage = @"relay";
+                if (savedErrno != 0 && savedErrno != EINPROGRESS) {
+                    msg = [NSString stringWithFormat:@"%@: %s", msg, strerror(savedErrno)];
+                }
             } else if (rc == K93_RD_ERR_PROTOBUF || rc == K93_RD_ERR_BOUNDS) {
+                errStage = @"protocol";
                 code = K93DeskErrorProtocolViolation;
-            } else if ((rc == K93_RD_ERR_IO || rc == K93_RD_ERR_RENDEZVOUS || rc == K93_RD_ERR_RELAY) &&
-                       savedErrno != 0 && savedErrno != EINPROGRESS) {
+            } else if (rc == K93_RD_ERR_IO && savedErrno != 0 && savedErrno != EINPROGRESS) {
                 msg = [NSString stringWithFormat:@"%@: %s", msg, strerror(savedErrno)];
             }
-            [self transitionState:K93_DESK_STATE_ERROR message:msg];
+            [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_HANDSHAKE
+                                                   protocol:K93_DESK_PROTO_RUSTDESK
+                                                 durationMs:connMs
+                                                    success:NO
+                                                     detail:msg];
+            [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:K93_DESK_PROTO_RUSTDESK
+                                                             errorCode:code
+                                                               osErrno:savedErrno
+                                                                 stage:errStage
+                                                          serverReason:msg
+                                                               message:msg];
             [self emitErrorCode:code message:msg];
         }
         return;
@@ -535,10 +677,27 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
 
     [_lock lock];
     BOOL stoppedAfterConnect = (_stopRequested || _sessionGen != gen || _client != c);
+    K93RDCipherMode activeCipher = _cipherMode;
     [_lock unlock];
     if (stoppedAfterConnect) {
         return;
     }
+
+    BOOL enc = k93_rd_is_encrypted(c) ? YES : NO;
+    BOOL relayed = k93_rd_is_relayed(c) ? YES : NO;
+    NSString *authMethod = enc
+        ? ((activeCipher == K93_RD_CIPHER_NACL_SECRETBOX) ? @"NaCl_SecretBox_SHA256" : @"ChaCha20_Poly1305_SHA256")
+        : @"RustDesk_Plain_SHA256";
+    [[K93DeskTelemetry sharedTelemetry] recordStage:K93_DESK_STAGE_HANDSHAKE
+                                           protocol:K93_DESK_PROTO_RUSTDESK
+                                         durationMs:connMs
+                                            success:YES
+                                             detail:(relayed ? @"hbbr_relay" : @"direct_lan")];
+    [[K93DeskTelemetry sharedTelemetry] recordAuthNegotiatedForProtocol:K93_DESK_PROTO_RUSTDESK
+                                                                 method:authMethod
+                                                           securityCode:(int32_t)activeCipher
+                                                              tlsActive:enc
+                                                                 detail:(relayed ? @"relayed" : @"direct")];
 
     K93RDPeerInfo info;
     k93_rd_get_peer_info(c, &info);
@@ -555,67 +714,78 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
     uint64_t lastPingUs = lastStatsUs;
 
     for (;;) {
-        [_lock lock];
-        BOOL stop = (_stopRequested || _sessionGen != gen || _client != c);
-        [_lock unlock];
-        if (stop) {
-            break;
-        }
-
-        [self flushOutboundCommandsOnIOQueue:c];
-
-        errno = 0;
-        int pr = k93_rd_poll_message(c, 50u);
-        int pollErrno = errno;
-        if (pr < 0 && pr != K93_RD_ERR_UNSUPPORTED_CODEC) {
+        @autoreleasepool {
             [_lock lock];
-            BOOL expectedStop = (_stopRequested || _sessionGen != gen);
+            BOOL stop = (_stopRequested || _sessionGen != gen || _client != c);
             [_lock unlock];
-            if (!expectedStop) {
-                const char *errCStr = k93_rd_last_error(c);
-                NSString *msg = (errCStr && errCStr[0] != '\0')
-                                    ? ([NSString stringWithUTF8String:errCStr] ?: @"RustDesk session closed")
-                                    : @"RustDesk session closed";
-                if (pr == K93_RD_ERR_CLOSED) {
-                    [self transitionState:K93_DESK_STATE_DISCONNECTED message:msg];
-                } else {
-                    K93DeskErrorCode pcode = K93DeskErrorProtocolViolation;
-                    if (pr == K93_RD_ERR_TIMEOUT) {
-                        pcode = K93DeskErrorTimeout;
-                    } else if (pr == K93_RD_ERR_CRYPTO) {
-                        pcode = K93DeskErrorTLSFailed;
-                    } else if (pr == K93_RD_ERR_IO) {
-                        pcode = K93DeskErrorConnectionFailed;
-                        if (pollErrno != 0 && pollErrno != EINPROGRESS) {
-                            msg = [NSString stringWithFormat:@"%@: %s", msg, strerror(pollErrno)];
-                        }
-                    }
-                    [self transitionState:K93_DESK_STATE_ERROR message:msg];
-                    [self emitErrorCode:pcode message:msg];
-                }
+            if (stop) {
+                break;
             }
-            break;
-        }
 
-        uint64_t now = k93RDBackendNowUs();
-        if (now > lastPingUs && (now - lastPingUs) >= 2000000u) {
-            lastPingUs = now;
-            (void)k93_rd_send_ping(c);
-        }
-        if (now > lastStatsUs && (now - lastStatsUs) >= 500000u) {
-            lastStatsUs = now;
-            K93DeskSessionStats st;
-            k93_rd_get_stats(c, &st);
-            [_lock lock];
-            st.decode_ms = _lastDecodeMs;
-            st.frames_decoded = _framesDecoded;
-            st.dropped_frames += _decodeErrors;
-            st.is_wired_usb = _isWiredUSB ? true : false;
-            _cachedStats = st;
-            id<K93DeskBackendDelegate> del = _delegate;
-            [_lock unlock];
-            if (del && [del respondsToSelector:@selector(deskBackend:didUpdateStats:)]) {
-                [del deskBackend:self didUpdateStats:&st];
+            [self flushOutboundCommandsOnIOQueue:c];
+
+            errno = 0;
+            int pr = k93_rd_poll_message(c, K93_RD_POLL_SLICE_MS);
+            int pollErrno = errno;
+            if (pr < 0 && pr != K93_RD_ERR_UNSUPPORTED_CODEC) {
+                [_lock lock];
+                BOOL expectedStop = (_stopRequested || _sessionGen != gen);
+                [_lock unlock];
+                if (!expectedStop) {
+                    const char *errCStr = k93_rd_last_error(c);
+                    NSString *msg = (errCStr && errCStr[0] != '\0')
+                                        ? ([NSString stringWithUTF8String:errCStr] ?: @"RustDesk session closed")
+                                        : @"RustDesk session closed";
+                    if (pr == K93_RD_ERR_CLOSED) {
+                        [self transitionState:K93_DESK_STATE_DISCONNECTED message:msg];
+                    } else {
+                        K93DeskErrorCode pcode = K93DeskErrorProtocolViolation;
+                        if (pr == K93_RD_ERR_TIMEOUT) {
+                            pcode = K93DeskErrorTimeout;
+                        } else if (pr == K93_RD_ERR_CRYPTO) {
+                            pcode = K93DeskErrorTLSFailed;
+                        } else if (pr == K93_RD_ERR_IO) {
+                            pcode = K93DeskErrorConnectionFailed;
+                            if (pollErrno != 0 && pollErrno != EINPROGRESS) {
+                                msg = [NSString stringWithFormat:@"%@: %s", msg, strerror(pollErrno)];
+                            }
+                        }
+                        [[K93DeskTelemetry sharedTelemetry] recordErrorForProtocol:K93_DESK_PROTO_RUSTDESK
+                                                                         errorCode:pcode
+                                                                           osErrno:pollErrno
+                                                                             stage:@"stream"
+                                                                      serverReason:msg
+                                                                           message:msg];
+                        [self emitErrorCode:pcode message:msg];
+                    }
+                }
+                break;
+            }
+
+            uint64_t now = k93RDBackendNowUs();
+            if (now > lastPingUs && (now - lastPingUs) >= 2000000u) {
+                lastPingUs = now;
+                (void)k93_rd_send_ping(c);
+            }
+            if (now > lastStatsUs && (now - lastStatsUs) >= 500000u) {
+                lastStatsUs = now;
+                K93DeskSessionStats st;
+                k93_rd_get_stats(c, &st);
+                [_lock lock];
+                st.decode_ms = _lastDecodeMs;
+                st.frames_decoded = _framesDecoded;
+                st.dropped_frames += _decodeErrors;
+                st.is_wired_usb = _isWiredUSB ? true : false;
+                _cachedStats = st;
+                id<K93DeskBackendDelegate> del = _delegate;
+                [_lock unlock];
+                [[K93DeskTelemetry sharedTelemetry] recordPerfFromStats:&st
+                                                               uploadMs:0.0f
+                                                          still444Tiles:0u
+                                                                  force:NO];
+                if (del && [del respondsToSelector:@selector(deskBackend:didUpdateStats:)]) {
+                    [del deskBackend:self didUpdateStats:&st];
+                }
             }
         }
     }
@@ -623,7 +793,39 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
 
 #pragma mark - Synchronous Zero-Leak Disconnect
 
+- (void)cleanupClientOnIOQueue {
+    @autoreleasepool {
+        K93RDClient *toFree = NULL;
+        [_lock lock];
+        toFree = _client;
+        _client = NULL;
+        _state = K93_DESK_STATE_DISCONNECTED;
+        _inputHead = 0u;
+        _inputCount = 0u;
+        _hasPendingPointer = NO;
+        _lastPointerEnqUs = 0u;
+        memset(&_pendingPointer, 0, sizeof(_pendingPointer));
+        _pendingKeyframe = NO;
+        [self closeWakePipe];
+        memset(&_cachedStats, 0, sizeof(_cachedStats));
+        _cachedStats.protocol = K93_DESK_PROTO_RUSTDESK;
+        _cachedStats.state = K93_DESK_STATE_DISCONNECTED;
+        _cachedStats.using_h264 = true;
+        snprintf(_cachedStats.mode_name, sizeof(_cachedStats.mode_name), "RustDesk H.264");
+        snprintf(_cachedStats.status_message, sizeof(_cachedStats.status_message), "Disconnected");
+        [_lock unlock];
+
+        if (toFree != NULL) {
+            k93_rd_client_destroy(toFree);
+        }
+    }
+}
+
 - (void)disconnect {
+    [self disconnectFromDealloc:NO];
+}
+
+- (void)disconnectFromDealloc:(BOOL)fromDealloc {
     K93RDClient *clientToInterrupt = NULL;
     K93H264Decoder *decoder = nil;
     [_lock lock];
@@ -638,38 +840,31 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
         k93_rd_interrupt(clientToInterrupt);
     }
 
-    dispatch_block_t cleanupBlock = ^{
-        K93RDClient *toFree = NULL;
-        [self->_lock lock];
-        toFree = self->_client;
-        self->_client = NULL;
-        self->_state = K93_DESK_STATE_DISCONNECTED;
-        self->_inputHead = 0u;
-        self->_inputCount = 0u;
-        self->_pendingKeyframe = NO;
-        [self closeWakePipe];
-        memset(&self->_cachedStats, 0, sizeof(self->_cachedStats));
-        self->_cachedStats.protocol = K93_DESK_PROTO_RUSTDESK;
-        self->_cachedStats.state = K93_DESK_STATE_DISCONNECTED;
-        self->_cachedStats.using_h264 = true;
-        snprintf(self->_cachedStats.mode_name, sizeof(self->_cachedStats.mode_name), "RustDesk H.264");
-        snprintf(self->_cachedStats.status_message, sizeof(self->_cachedStats.status_message), "Disconnected");
-        [self->_lock unlock];
-
-        if (toFree != NULL) {
-            k93_rd_client_destroy(toFree);
+    BOOL onIOQueue = (dispatch_get_specific(kK93RDIoQueueKey) == kK93RDIoQueueKey);
+    if (fromDealloc) {
+        if (onIOQueue) {
+            [self cleanupClientOnIOQueue];
+        } else if (_ioQueue != NULL) {
+            __unsafe_unretained K93RustDeskBackend *unretainedSelf = self;
+            dispatch_sync(_ioQueue, ^{
+                [unretainedSelf cleanupClientOnIOQueue];
+            });
         }
-    };
-    if (dispatch_get_specific(kK93RDIoQueueKey) == kK93RDIoQueueKey) {
+    } else if (onIOQueue) {
         /* Defer client destroy until current _ioQueue worker frame unwinds (zero UAF). */
-        dispatch_async(_ioQueue, cleanupBlock);
-    } else {
-        dispatch_sync(_ioQueue, cleanupBlock);
+        dispatch_async(_ioQueue, ^{
+            [self cleanupClientOnIOQueue];
+        });
+    } else if (_ioQueue != NULL) {
+        dispatch_sync(_ioQueue, ^{
+            [self cleanupClientOnIOQueue];
+        });
     }
 
     if (decoder != nil) {
         [decoder flush];
     }
+    [[K93DeskTelemetry sharedTelemetry] flush];
 }
 
 #pragma mark - Input, Keyframe, 4:4:4 Toggle & Stats
@@ -678,19 +873,45 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
     if (!event) {
         return NO;
     }
+    uint64_t nowUs = k93RDBackendNowUs();
     [_lock lock];
     if (_stopRequested || _state != K93_DESK_STATE_STREAMING || _client == NULL) {
         [_lock unlock];
         return NO;
     }
-    if (_inputCount >= K93_RD_INPUT_QUEUE_CAP) {
-        _inputHead = (_inputHead + 1u) % K93_RD_INPUT_QUEUE_CAP;
-        _inputCount--;
+    if (event->kind == K93_DESK_INPUT_POINTER_ABS ||
+        event->kind == K93_DESK_INPUT_POINTER_REL) {
+        /* 60 Hz (16 ms) pointer-move coalescing so touch drags stay crisp and never queue stale packets. */
+        BOOL readyNow = (!_hasPendingPointer &&
+                         (_lastPointerEnqUs == 0u || nowUs < _lastPointerEnqUs ||
+                          (nowUs - _lastPointerEnqUs) >= K93_RD_PTR_COALESCE_US));
+        if (readyNow) {
+            [self enqueueInputLocked:event];
+            _lastPointerEnqUs = nowUs;
+            [self signalWakePipeLocked];
+        } else {
+            if (_hasPendingPointer && _pendingPointer.kind != event->kind) {
+                [self flushPendingPointerLocked:nowUs];
+                [self signalWakePipeLocked];
+            }
+            if (_hasPendingPointer &&
+                _pendingPointer.kind == K93_DESK_INPUT_POINTER_REL &&
+                event->kind == K93_DESK_INPUT_POINTER_REL) {
+                _pendingPointer.dx += event->dx;
+                _pendingPointer.dy += event->dy;
+                _pendingPointer.button_mask = event->button_mask;
+                _pendingPointer.modifiers = event->modifiers;
+            } else {
+                _pendingPointer = *event;
+                _hasPendingPointer = YES;
+            }
+        }
+    } else {
+        /* Flush any coalesced pointer move immediately BEFORE button/wheel/key events. */
+        [self flushPendingPointerLocked:nowUs];
+        [self enqueueInputLocked:event];
+        [self signalWakePipeLocked];
     }
-    uint32_t tail = (_inputHead + _inputCount) % K93_RD_INPUT_QUEUE_CAP;
-    _inputRing[tail] = *event;
-    _inputCount++;
-    [self signalWakePipeLocked];
     [_lock unlock];
     return YES;
 }
@@ -702,6 +923,8 @@ static const void *kK93RDIoQueueKey = &kK93RDIoQueueKey;
         [self signalWakePipeLocked];
     }
     [_lock unlock];
+    [[K93DeskTelemetry sharedTelemetry] recordKeyframeRequestForProtocol:K93_DESK_PROTO_RUSTDESK
+                                                                  reason:@"manual"];
 }
 
 - (BOOL)toggleStill444Mode:(BOOL)enabled {

@@ -3,10 +3,11 @@
 
 /*
  * K93DeskWOL.h
- * K93Desk v1.0.0 - Pure-C99 Wake-on-LAN Magic Packet Builder & UDP Sender
+ * K93Desk v1.3.0 - Pure-C99 Wake-on-LAN Magic Packet Builder & UDP Sender
  *
- * Parses IEEE 802 MAC addresses, builds standard 102-byte AMD/Magic Packet
- * payloads (6x 0xFF + 16x MAC), and broadcasts via UDP (default 255.255.255.255:9).
+ * Delegates IEEE 802 MAC parsing, 102-byte AMD/Magic Packet construction
+ * (6x 0xFF + 16x MAC), and UDP broadcast transmission to K93ApplianceKit v2.0.0
+ * K93UDPSocket (default 255.255.255.255:9).
  */
 
 #include <stddef.h>

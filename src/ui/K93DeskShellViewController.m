@@ -2,7 +2,9 @@
 #import "ui/K93DeskHostsViewController.h"
 #import "ui/K93DeskCanvasViewController.h"
 #import "ui/K93DeskProtocolsViewController.h"
+#import "ui/K93DeskDiagnosticsViewController.h"
 #import "core/K93DeskSessionManager.h"
+#import "core/K93DeskTelemetry.h"
 #import "app/K93DeskSelfTest.h"
 
 @interface K93DeskShellViewController () <K93DeskHostsViewControllerDelegate>
@@ -10,7 +12,7 @@
 @property (nonatomic, strong, readwrite) K93DeskHostsViewController *hostsVC;
 @property (nonatomic, strong, readwrite) K93DeskCanvasViewController *canvasVC;
 @property (nonatomic, strong, readwrite) K93DeskProtocolsViewController *protocolsVC;
-@property (nonatomic, strong, readwrite) K93DiagnosticsViewController *diagnosticsVC;
+@property (nonatomic, strong, readwrite) K93DeskDiagnosticsViewController *diagnosticsVC;
 @end
 
 @implementation K93DeskShellViewController
@@ -37,9 +39,11 @@
         [[K93DeskProtocolsViewController alloc] initWithSessionManager:mgr
                                                              hostStore:[hosts hostStorePointer]
                                                                  theme:resolved];
-    K93DiagnosticsViewController *diag = [[K93DiagnosticsViewController alloc] initWithTheme:resolved];
+    K93DeskTelemetry *telemetry = [K93DeskTelemetry sharedTelemetry];
+    K93DeskDiagnosticsViewController *diag =
+        [[K93DeskDiagnosticsViewController alloc] initWithTelemetry:telemetry theme:resolved];
     diag.appDisplayName = @"K93Desk";
-    diag.appVersionString = @"1.1.0";
+    diag.appVersionString = @K93_DESK_VERSION_STRING;
     diag.topContentInset = 76.0f;
 
     NSArray<K93ShellTabItem *> *items = @[
@@ -63,7 +67,7 @@
         protocols.topContentInset = 76.0f;
         diag.topContentInset = 76.0f;
 
-        self.leftStatusText = @"K93Desk 1.1";
+        self.leftStatusText = @"K93Desk 1.3";
         self.leftStatusIconName = @"wifi";
         self.leftStatusAccentBarVisible = YES;
 
@@ -121,10 +125,18 @@
         canvas.onSessionStateMessage = ^(NSString *message, NSString * _Nullable iconName) {
             [weakSelf showToast:message iconName:iconName];
         };
+        canvas.onSaveHostCredentials = ^(NSString *hostId, NSString * _Nullable username, NSString * _Nullable password) {
+            [weakSelf.hostsVC updateSavedCredentialsForHostId:hostId
+                                                     username:username
+                                                     password:password];
+        };
+        canvas.onDisableTLSForHost = ^(NSString *hostId) {
+            [weakSelf.hostsVC setTLSEnabled:NO forHostId:hostId];
+        };
 
         diag.onRunSelfTest = ^(K93DiagnosticsViewController *controller) {
             (void)controller;
-            [weakSelf showToast:@"Running 80+ K93Desk silicon self-tests..." iconName:@"cpu"];
+            [weakSelf showToast:@"Running 140+ K93Desk silicon self-tests..." iconName:@"cpu"];
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                 K93DeskSelfTestSummary summary = [K93DeskSelfTest runSelfTestWithSummary];
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -173,7 +185,7 @@
         self.leftStatusText = [NSString stringWithFormat:@"%@ CONNECTING...", pName];
         self.leftStatusIconName = @"network";
     } else {
-        self.leftStatusText = @"K93Desk 1.1";
+        self.leftStatusText = @"K93Desk 1.3";
         self.leftStatusIconName = @"wifi";
     }
 }
@@ -208,6 +220,24 @@
     NSError *err = nil;
     BOOL ok = [self.sessionManager connectToHost:profile error:&err];
     if (!ok) {
+        if (err && K93DeskErrorIsTLSMismatch(err)) {
+            [self selectTabAtIndex:1];
+            [self handleSessionNotification:nil];
+            [self.hostsVC reloadHosts];
+            [self.protocolsVC refreshState];
+            [self.canvasVC presentTLSMismatchPromptForError:err];
+            return;
+        }
+        if (err && (err.code == K93DeskErrorAuthFailed ||
+                    err.code == K93DeskErrorCredentialsRequired ||
+                    err.code == K93DeskErrorPairingRequired)) {
+            [self selectTabAtIndex:1];
+            [self handleSessionNotification:nil];
+            [self.hostsVC reloadHosts];
+            [self.protocolsVC refreshState];
+            [self.canvasVC presentInteractiveAuthPromptForError:err];
+            return;
+        }
         [K93AlertSheetController presentNoticeFrom:self
                                              title:@"Connection Failed"
                                            message:(err.localizedDescription ?: @"Unable to start remote session")
@@ -269,7 +299,7 @@
 
 - (K93MenuSheetController *)buildQuickControlsMenuForTheme:(K93Theme *)theme {
     K93MenuSheetController *menu = [[K93MenuSheetController alloc] initWithTitle:@"K93Desk Appliance Controls"
-                                                                         message:@"K93Desk 1.1 | 5-Engine Remote Desktop & Wireless Monitor"
+                                                                         message:@"K93Desk 1.3 | 5-Engine Remote Desktop & Wireless Monitor"
                                                                            theme:theme];
     __weak typeof(self) weakSelf = self;
 
@@ -297,6 +327,46 @@
         [weakSelf.canvasVC renderSynthetic444TestPattern];
     }]];
 
+    [menu addAction:[K93MenuAction actionWithTitle:@"Telemetry Flight Recorder"
+                                          subtitle:@"Inspect live JSONL logs & export postmortem"
+                                        detailText:nil
+                                          iconName:@"diagnostics"
+                                             style:K93MenuActionStyleDefault
+                                           checked:NO
+                                           handler:^{
+        [weakSelf selectTabAtIndex:3];
+        [weakSelf.diagnosticsVC selectSegment:K93DeskDiagnosticsSegmentFlightRecorder];
+    }]];
+
+    BOOL lanOn = [K93DeskTelemetry sharedTelemetry].lanServerRunning;
+    [menu addAction:[K93MenuAction actionWithTitle:@"LAN Telemetry HTTP Pull"
+                                          subtitle:@"Toggle read-only /api/telemetry/latest endpoint"
+                                        detailText:lanOn ? @"ON" : @"OFF"
+                                          iconName:@"network"
+                                             style:K93MenuActionStyleDefault
+                                           checked:lanOn
+                                           handler:^{
+        K93DeskShellViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        BOOL next = ![K93DeskTelemetry sharedTelemetry].lanServerRunning;
+        NSError *lanErr = nil;
+        BOOL ok = [strongSelf.diagnosticsVC setLANTelemetryServerEnabled:next error:&lanErr];
+        if (!ok) {
+            [K93AlertSheetController presentNoticeFrom:strongSelf
+                                                 title:@"LAN Telemetry Server Failed"
+                                               message:(lanErr.localizedDescription ?: @"Unable to bind LAN HTTP server.")
+                                               okTitle:@"OK"
+                                                 theme:strongSelf.currentTheme
+                                            completion:nil];
+        } else if (next) {
+            NSString *url = [K93DeskTelemetry sharedTelemetry].lanServerBaseURL ?: @"active";
+            [strongSelf showToast:[NSString stringWithFormat:@"LAN Telemetry ON (%@)", url]
+                         iconName:@"network"];
+        } else {
+            [strongSelf showToast:@"LAN Telemetry HTTP server stopped" iconName:@"stop"];
+        }
+    }]];
+
     [menu addAction:[K93MenuAction actionWithTitle:@"Memory Tier 1 Trim"
                                           subtitle:@"Release scratch caches (512 MB Jetsam guard)"
                                         detailText:@"T1"
@@ -307,6 +377,16 @@
         [[K93MemoryCoordinator sharedCoordinator] handleMemoryTier:K93MemoryTier1];
         [weakSelf.diagnosticsVC refreshMetrics];
         [weakSelf showToast:@"Memory Tier 1 trim complete" iconName:@"check"];
+    }]];
+
+    [menu addAction:[K93MenuAction actionWithTitle:@"Clear Sample Hosts"
+                                          subtitle:@"Remove seeded demo hosts (keeps your hosts)"
+                                        detailText:nil
+                                          iconName:@"trash"
+                                             style:K93MenuActionStyleDestructive
+                                           checked:NO
+                                           handler:^{
+        [weakSelf.hostsVC clearSampleHosts];
     }]];
 
     if (self.sessionManager.hasActiveSession) {

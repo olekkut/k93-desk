@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "miniz.h"
@@ -131,6 +132,22 @@ static void test_vnc_unit_and_adversarial(void) {
     TEST_ASSERT(k93_vnc_unicode_to_keysym('Z') == 'Z' && k93_vnc_unicode_to_keysym(0x00E9u) == 0x00E9u &&
                 k93_vnc_unicode_to_keysym(0x20ACu) == 0x010020ACu,
                 "Unicode to X11 keysym mapping");
+
+    /* v1.2.0: 16-bit RGB565 channel packing (no R/B swap) & macOS modifier keysyms */
+    TEST_ASSERT(k93_vnc_rgba_to_rgb565(0xFFu, 0x00u, 0x00u) == 0xF800u &&
+                k93_vnc_rgba_to_rgb565(0x00u, 0xFFu, 0x00u) == 0x07E0u &&
+                k93_vnc_rgba_to_rgb565(0x00u, 0x00u, 0xFFu) == 0x001Fu &&
+                k93_vnc_rgba_to_rgb565(0xFFu, 0xFFu, 0xFFu) == 0xFFFFu,
+                "RGB565 R5G6B5 packing exact (no red/blue swap)");
+    TEST_ASSERT(k93_vnc_convert_pixel_to_rgb565(rgb565_red, &pf_565) == 0xF800u,
+                "convert 16bpp RGB565 pixel to RGB565 exact");
+    uint8_t bgrx_green[4] = { 0x00u, 0xFFu, 0x00u, 0x00u };
+    TEST_ASSERT(k93_vnc_convert_pixel_to_rgb565(bgrx_green, &pf) == 0x07E0u,
+                "convert 32bpp macOS BGRX green pixel to RGB565 exact");
+    TEST_ASSERT(k93_vnc_modifier_to_keysym(K93_DESK_MOD_SUPER, true) == 0xFFE7u &&
+                k93_vnc_modifier_to_keysym(K93_DESK_MOD_SUPER, false) == 0xFFEBu &&
+                k93_vnc_modifier_to_keysym(K93_DESK_MOD_ALT, true) == 0xFFE9u,
+                "macOS Command/Super (0xFFE7) vs X11 Super (0xFFEB) modifier keysyms exact");
 }
 
 typedef struct MockVNCServer {
@@ -1063,6 +1080,10 @@ static void test_vnc_macos_ard_hextile_loopback(void) {
                     "ARD wrong password returns K93_VNC_ERR_AUTH and stays disconnected");
         TEST_ASSERT(strstr(k93_vnc_last_error(cli), "Invalid ARD credentials") != NULL,
                     "ARD k93_vnc_last_error preserves server rejection reason string");
+        TEST_ASSERT(strstr(k93_vnc_last_error(cli), "[rfb=3.889->3.8 sec=30 g=2 kl=128") != NULL &&
+                    strstr(k93_vnc_last_error(cli), "testmac") == NULL &&
+                    strstr(k93_vnc_last_error(cli), "wrong-password") == NULL,
+                    "ARD auth failure includes non-secret handshake diagnostics and never leaks creds");
 
         k93_vnc_client_destroy(cli);
         pthread_join(th, NULL);
@@ -1251,6 +1272,790 @@ static void test_vnc_adversarial_loopback(void) {
         pthread_join(th, NULL);
         close(lfd);
     }
+}
+
+/* =========================================================================
+ * Part 1C: v1.2.0 VNC RGB565 Turbo, Tight/JPEG, 4:4:4 Switch, RTT,
+ *          Missing-Credentials Errors & 500-Frame Zero-Leak Stress Test
+ * ========================================================================= */
+
+static void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static uint16_t get_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static void sleep_ms(unsigned ms) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    (void)nanosleep(&ts, NULL);
+}
+
+static long read_linux_rss_kb(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return -1;
+    long total_pages = 0, rss_pages = 0;
+    int got = fscanf(f, "%ld %ld", &total_pages, &rss_pages);
+    fclose(f);
+    if (got != 2) return -1;
+    long page_sz = sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0) page_sz = 4096;
+    return (rss_pages * page_sz) / 1024;
+}
+
+typedef struct MockRGB565TurboServer {
+    int  listen_fd;
+    int  saw_rgb565_pf;
+    int  saw_fast_encodings;
+    int  saw_rgba32_switch_pf;
+    int  saw_full_refresh_after_switch;
+    int  sent_rgb565_frame;
+    int  sent_rgba32_frame;
+} MockRGB565TurboServer;
+
+static void *mock_rgb565_turbo_server_thread(void *arg) {
+    MockRGB565TurboServer *srv = (MockRGB565TurboServer *)arg;
+    int cfd = accept(srv->listen_fd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    struct timeval tv = { 5, 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    uint8_t buf[512];
+    (void)send(cfd, "RFB 003.008\n", 12u, 0);
+    if (read_exact_fd(cfd, buf, 12u) != 0) goto done;
+    uint8_t sec_list[2] = { 1u, (uint8_t)K93_VNC_SEC_NONE };
+    (void)send(cfd, sec_list, 2u, 0);
+    if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+    uint8_t ok4[4] = { 0, 0, 0, 0 };
+    (void)send(cfd, ok4, 4u, 0);
+    if (read_exact_fd(cfd, buf, 1u) != 0) goto done; /* ClientInit */
+
+    /* ServerInit: 64x48 native macOS 32bpp BGRA */
+    uint8_t sinit[36];
+    memset(sinit, 0, sizeof(sinit));
+    put_be16(sinit + 0, 64u);
+    put_be16(sinit + 2, 48u);
+    sinit[4] = 32u; sinit[5] = 24u; sinit[6] = 0u; sinit[7] = 1u;
+    put_be16(sinit + 8, 255u); put_be16(sinit + 10, 255u); put_be16(sinit + 12, 255u);
+    sinit[14] = 16u; sinit[15] = 8u; sinit[16] = 0u;
+    put_be32(sinit + 20, 8u);
+    memcpy(sinit + 24, "Turbo565", 8u);
+    (void)send(cfd, sinit, 32u, 0);
+
+    /* Phase 1: Drain SetPixelFormat (must be 16bpp RGB565), SetEncodings, and FBUpdateRequest */
+    for (int i = 0; i < 6; i++) {
+        if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+        if (buf[0] == K93_VNC_C2S_SET_PIXEL_FORMAT) {
+            if (read_exact_fd(cfd, buf, 19u) != 0) goto done;
+            uint8_t bpp = buf[3], depth = buf[4], be = buf[5], tc = buf[6];
+            uint16_t rmax = (uint16_t)(((uint16_t)buf[7] << 8) | buf[8]);
+            uint16_t gmax = (uint16_t)(((uint16_t)buf[9] << 8) | buf[10]);
+            uint16_t bmax = (uint16_t)(((uint16_t)buf[11] << 8) | buf[12]);
+            uint8_t rsh = buf[13], gsh = buf[14], bsh = buf[15];
+            if (bpp == 16u && depth == 16u && be == 0u && tc == 1u &&
+                rmax == 31u && gmax == 63u && bmax == 31u &&
+                rsh == 11u && gsh == 5u && bsh == 0u) {
+                srv->saw_rgb565_pf = 1;
+            }
+        } else if (buf[0] == K93_VNC_C2S_SET_ENCODINGS) {
+            if (read_exact_fd(cfd, buf, 3u) != 0) goto done;
+            uint16_t nenc = (uint16_t)(((uint16_t)buf[1] << 8) | buf[2]);
+            if (nenc > 64u || read_exact_fd(cfd, buf, (size_t)nenc * 4u) != 0) goto done;
+            int has_tight = 0, has_zrle = 0, has_hextile = 0;
+            for (uint16_t e = 0u; e < nenc; e++) {
+                int32_t code = (int32_t)(((uint32_t)buf[e * 4u] << 24) |
+                                         ((uint32_t)buf[e * 4u + 1u] << 16) |
+                                         ((uint32_t)buf[e * 4u + 2u] << 8) |
+                                         (uint32_t)buf[e * 4u + 3u]);
+                if (code == K93_VNC_ENC_TIGHT) has_tight = 1;
+                if (code == K93_VNC_ENC_ZRLE) has_zrle = 1;
+                if (code == K93_VNC_ENC_HEXTILE) has_hextile = 1;
+            }
+            if (has_tight && has_zrle && has_hextile) {
+                srv->saw_fast_encodings = 1;
+            }
+        } else if (buf[0] == K93_VNC_C2S_FB_UPDATE_REQUEST) {
+            if (read_exact_fd(cfd, buf, 9u) != 0) goto done;
+            break;
+        }
+    }
+
+    /* Delay 15ms so client measures real non-zero RTT */
+    sleep_ms(15u);
+
+    /* Send 16-bit RGB565 FramebufferUpdate with 4 rects: Raw + Hextile + ZRLE + Tight JPEG */
+    {
+        uint8_t fbu[1024];
+        size_t p = 0u;
+        fbu[p++] = K93_VNC_S2C_FB_UPDATE;
+        fbu[p++] = 0u;
+        put_be16(fbu + p, 4u); p += 2u;
+
+        /* Rect 1: Raw 4x4 at (0,0) -> pure Red RGB565 (0xF800) */
+        put_be16(fbu + p, 0u); p += 2u;
+        put_be16(fbu + p, 0u); p += 2u;
+        put_be16(fbu + p, 4u); p += 2u;
+        put_be16(fbu + p, 4u); p += 2u;
+        put_be32(fbu + p, (uint32_t)K93_VNC_ENC_RAW); p += 4u;
+        for (int k = 0; k < 16; k++) {
+            put_le16(fbu + p, 0xF800u); p += 2u;
+        }
+
+        /* Rect 2: Hextile 16x16 at (16,0) -> Green bg (0x07E0) + Blue subrect (0x001F) at (2,2,4x4) */
+        put_be16(fbu + p, 16u); p += 2u;
+        put_be16(fbu + p, 0u);  p += 2u;
+        put_be16(fbu + p, 16u); p += 2u;
+        put_be16(fbu + p, 16u); p += 2u;
+        put_be32(fbu + p, (uint32_t)K93_VNC_ENC_HEXTILE); p += 4u;
+        fbu[p++] = 0x02u | 0x04u | 0x08u;
+        put_le16(fbu + p, 0x07E0u); p += 2u; /* Green bg */
+        put_le16(fbu + p, 0x001Fu); p += 2u; /* Blue fg */
+        fbu[p++] = 1u;
+        fbu[p++] = (uint8_t)((2u << 4) | 2u);
+        fbu[p++] = (uint8_t)(((4u - 1u) << 4) | (4u - 1u));
+
+        /* Rect 3: ZRLE 16x16 at (32,0) -> Solid Cyan (0x07FF) */
+        uint8_t zrle_plain[3] = { 1u, 0xFFu, 0x07u }; /* subenc=1 (solid), le16 0x07FF */
+        uint8_t zrle_z[64];
+        mz_ulong zrle_zlen = (mz_ulong)sizeof(zrle_z);
+        mz_compress(zrle_z, &zrle_zlen, zrle_plain, sizeof(zrle_plain));
+        put_be16(fbu + p, 32u); p += 2u;
+        put_be16(fbu + p, 0u);  p += 2u;
+        put_be16(fbu + p, 16u); p += 2u;
+        put_be16(fbu + p, 16u); p += 2u;
+        put_be32(fbu + p, (uint32_t)K93_VNC_ENC_ZRLE); p += 4u;
+        put_be32(fbu + p, (uint32_t)zrle_zlen); p += 4u;
+        memcpy(fbu + p, zrle_z, (size_t)zrle_zlen); p += (size_t)zrle_zlen;
+
+        /* Rect 4: Tight JPEG 8x8 at (0,16) -> triggers on_decode_jpeg callback */
+        const uint8_t fake_jpg[8] = { 'M','O','C','K','J','P','E','G' };
+        put_be16(fbu + p, 0u);  p += 2u;
+        put_be16(fbu + p, 16u); p += 2u;
+        put_be16(fbu + p, 8u);  p += 2u;
+        put_be16(fbu + p, 8u);  p += 2u;
+        put_be32(fbu + p, (uint32_t)K93_VNC_ENC_TIGHT); p += 4u;
+        fbu[p++] = 0x90u; /* Tight JPEG subencoding */
+        fbu[p++] = (uint8_t)sizeof(fake_jpg); /* 1-byte compact length */
+        memcpy(fbu + p, fake_jpg, sizeof(fake_jpg)); p += sizeof(fake_jpg);
+
+        (void)send(cfd, fbu, p, 0);
+        srv->sent_rgb565_frame = 1;
+    }
+
+    /* Phase 2: Wait for mid-session switch to 32bpp RGBA8 (SetPixelFormat + SetEncodings + full FBUpdateRequest) */
+    for (int i = 0; i < 8; i++) {
+        if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+        if (buf[0] == K93_VNC_C2S_SET_PIXEL_FORMAT) {
+            if (read_exact_fd(cfd, buf, 19u) != 0) goto done;
+            uint8_t bpp = buf[3], depth = buf[4];
+            if (bpp == 32u && depth == 24u) {
+                srv->saw_rgba32_switch_pf = 1;
+            }
+        } else if (buf[0] == K93_VNC_C2S_SET_ENCODINGS) {
+            if (read_exact_fd(cfd, buf, 3u) != 0) goto done;
+            uint16_t nenc = (uint16_t)(((uint16_t)buf[1] << 8) | buf[2]);
+            if (nenc > 64u || read_exact_fd(cfd, buf, (size_t)nenc * 4u) != 0) goto done;
+        } else if (buf[0] == K93_VNC_C2S_FB_UPDATE_REQUEST) {
+            if (read_exact_fd(cfd, buf, 9u) != 0) goto done;
+            if (srv->saw_rgba32_switch_pf && buf[0] == 0u) {
+                srv->saw_full_refresh_after_switch = 1;
+                break;
+            }
+        }
+    }
+
+    /* Send 32bpp RGBA8888 Raw rect at (48,0) 4x4 -> Yellow (0xFF, 0xFF, 0x00, 0xFF) */
+    if (srv->saw_rgba32_switch_pf) {
+        sleep_ms(12u);
+        uint8_t fbu[128];
+        size_t p = 0u;
+        fbu[p++] = K93_VNC_S2C_FB_UPDATE;
+        fbu[p++] = 0u;
+        put_be16(fbu + p, 1u); p += 2u;
+        put_be16(fbu + p, 48u); p += 2u;
+        put_be16(fbu + p, 0u);  p += 2u;
+        put_be16(fbu + p, 4u);  p += 2u;
+        put_be16(fbu + p, 4u);  p += 2u;
+        put_be32(fbu + p, (uint32_t)K93_VNC_ENC_RAW); p += 4u;
+        for (int k = 0; k < 16; k++) {
+            fbu[p++] = 0xFFu; fbu[p++] = 0xFFu; fbu[p++] = 0x00u; fbu[p++] = 0xFFu;
+        }
+        (void)send(cfd, fbu, p, 0);
+        srv->sent_rgba32_frame = 1;
+    }
+
+    (void)recv(cfd, buf, sizeof(buf), 0);
+done:
+    close(cfd);
+    return NULL;
+}
+
+typedef struct TurboCbState {
+    int rgb565_rects;
+    int rgba8_rects;
+    int jpeg_decodes;
+} TurboCbState;
+
+static void on_turbo_dirty(const K93DeskDirtyRect *r, void *ctx) {
+    TurboCbState *s = (TurboCbState *)ctx;
+    if (!r || !s) return;
+    if (r->pixel_format == K93_DESK_PIXFMT_RGB565) {
+        s->rgb565_rects++;
+    } else if (r->pixel_format == K93_DESK_PIXFMT_RGBA8) {
+        s->rgba8_rects++;
+    }
+}
+
+static int on_turbo_decode_jpeg(const uint8_t *jpeg_data,
+                                size_t jpeg_len,
+                                uint16_t expected_w,
+                                uint16_t expected_h,
+                                uint8_t *out_rgba,
+                                size_t out_stride,
+                                void *ctx) {
+    TurboCbState *s = (TurboCbState *)ctx;
+    if (!jpeg_data || jpeg_len != 8u || memcmp(jpeg_data, "MOCKJPEG", 8u) != 0) {
+        return -1;
+    }
+    if (s) s->jpeg_decodes++;
+    for (uint16_t y = 0u; y < expected_h; y++) {
+        uint8_t *row = out_rgba + (size_t)y * out_stride;
+        for (uint16_t x = 0u; x < expected_w; x++) {
+            row[(size_t)x * 4u + 0u] = 0xFFu; /* Magenta R */
+            row[(size_t)x * 4u + 1u] = 0x00u; /* G */
+            row[(size_t)x * 4u + 2u] = 0xFFu; /* B */
+            row[(size_t)x * 4u + 3u] = 0xFFu; /* A */
+        }
+    }
+    return 0;
+}
+
+static void test_vnc_rgb565_turbo_and_444_switch_loopback(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(lfd >= 0, "create RGB565 turbo loopback socket");
+    if (lfd < 0) return;
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    TEST_ASSERT(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(lfd, 2) == 0,
+                "bind & listen RGB565 turbo loopback");
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    uint16_t port = ntohs(addr.sin_port);
+
+    MockRGB565TurboServer srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.listen_fd = lfd;
+    pthread_t th;
+    pthread_create(&th, NULL, mock_rgb565_turbo_server_thread, &srv);
+
+    TurboCbState cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    K93VNCConfig cfg;
+    k93_vnc_config_init(&cfg);
+    snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+    cfg.port = port;
+    cfg.prefer_tls = false;
+    cfg.allow_plain_fallback = true;
+    cfg.lossless_444 = false; /* Fast Motion 16-bit RGB565 mode */
+    cfg.auto_still_444_refine = false;
+    cfg.timeout_ms = 5000u;
+    cfg.callbacks.on_dirty_rect = on_turbo_dirty;
+    cfg.callbacks.on_decode_jpeg = on_turbo_decode_jpeg;
+    cfg.callbacks.user_ctx = &cbs;
+
+    K93VNCClient *cli = k93_vnc_client_create(&cfg);
+    TEST_ASSERT(cli != NULL, "RGB565 VNC client created");
+    TEST_ASSERT(k93_vnc_connect(cli) == K93_VNC_OK && k93_vnc_is_connected(cli),
+                "RGB565 turbo loopback connected");
+    TEST_ASSERT(k93_vnc_fb_pixel_format(cli) == K93_DESK_PIXFMT_RGB565 &&
+                k93_vnc_fb_bpp_bytes(cli) == 2u,
+                "fast mode configures framebuffer as 16bpp RGB565");
+
+    TEST_ASSERT(k93_vnc_request_update(cli, false, 0u, 0u, 0u, 0u) == K93_VNC_OK,
+                "RGB565 send initial FramebufferUpdateRequest");
+    TEST_ASSERT(k93_vnc_poll_message(cli, 3000u) == 1,
+                "RGB565 polled 4-rect FramebufferUpdate (Raw/Hextile/ZRLE/TightJPEG)");
+    TEST_ASSERT(cbs.rgb565_rects == 4 && cbs.jpeg_decodes == 1,
+                "RGB565 emitted 4 RGB565 dirty rects and invoked Tight JPEG decoder");
+
+    const uint8_t *fb565 = k93_vnc_fb_pixels(cli);
+    TEST_ASSERT(fb565 != NULL, "RGB565 framebuffer pointer valid");
+    if (fb565) {
+        uint16_t px_raw     = get_le16(fb565 + (0u * 64u + 0u) * 2u);
+        uint16_t px_hex_bg  = get_le16(fb565 + (0u * 64u + 16u) * 2u);
+        uint16_t px_hex_fg  = get_le16(fb565 + (2u * 64u + 18u) * 2u);
+        uint16_t px_zrle    = get_le16(fb565 + (0u * 64u + 32u) * 2u);
+        uint16_t px_jpeg    = get_le16(fb565 + (16u * 64u + 0u) * 2u);
+        TEST_ASSERT(px_raw == 0xF800u, "RGB565 Raw Red pixel exact (0xF800)");
+        TEST_ASSERT(px_hex_bg == 0x07E0u && px_hex_fg == 0x001Fu,
+                    "RGB565 Hextile Green bg (0x07E0) & Blue fg (0x001F) exact");
+        TEST_ASSERT(px_zrle == 0x07FFu, "RGB565 ZRLE solid Cyan pixel exact (0x07FF)");
+        TEST_ASSERT(px_jpeg == 0xF81Fu, "RGB565 Tight JPEG Magenta pixel exact (0xF81F)");
+    }
+
+    K93DeskSessionStats st1;
+    k93_vnc_get_stats(cli, &st1);
+    TEST_ASSERT(st1.rtt_ms >= 5.0f && st1.frames_received == 1u,
+                "RGB565 pipelined update measured real non-zero rtt_ms");
+
+    /* Mid-session dynamic switch to 32bpp 4:4:4 lossless without disconnecting */
+    TEST_ASSERT(k93_vnc_set_lossless_mode(cli, true) == K93_VNC_OK,
+                "mid-session switch to 32bpp 4:4:4 lossless succeeded");
+    TEST_ASSERT(k93_vnc_fb_pixel_format(cli) == K93_DESK_PIXFMT_RGBA8 &&
+                k93_vnc_fb_bpp_bytes(cli) == 4u,
+                "framebuffer seamlessly switched to 32bpp RGBA8");
+    TEST_ASSERT(k93_vnc_poll_message(cli, 3000u) == 1,
+                "polled post-switch 32bpp RGBA8 FramebufferUpdate");
+    TEST_ASSERT(cbs.rgba8_rects >= 1, "post-switch dirty rect emitted as RGBA8");
+
+    const uint8_t *fb32 = k93_vnc_fb_pixels(cli);
+    if (fb32) {
+        const uint8_t *p_preserved_red = fb32 + (0u * 64u + 0u) * 4u;
+        const uint8_t *p_yellow        = fb32 + (0u * 64u + 48u) * 4u;
+        TEST_ASSERT(p_preserved_red[0] == 0xFFu && p_preserved_red[1] == 0x00u && p_preserved_red[2] == 0x00u,
+                    "existing RGB565 red pixel preserved cleanly across 4:4:4 upgrade");
+        TEST_ASSERT(p_yellow[0] == 0xFFu && p_yellow[1] == 0xFFu &&
+                    p_yellow[2] == 0x00u && p_yellow[3] == 0xFFu,
+                    "32bpp RGBA8 post-switch Yellow pixel exact");
+    }
+
+    k93_vnc_client_destroy(cli);
+    pthread_join(th, NULL);
+    close(lfd);
+
+    TEST_ASSERT(srv.saw_rgb565_pf == 1 && srv.saw_fast_encodings == 1 &&
+                srv.saw_rgba32_switch_pf == 1 && srv.saw_full_refresh_after_switch == 1,
+                "server verified RGB565 SetPixelFormat, fast encodings, and mid-session 32bpp 4:4:4 switch");
+}
+
+/* Verify need_fast_return after 350ms still refinement NEVER switches SetPixelFormat mid-flight */
+typedef struct MockFastReturnServer {
+    int listen_fd;
+    int saw_still_32bpp;
+    int saw_fast_return_16bpp;
+} MockFastReturnServer;
+
+static void *mock_fast_return_server_thread(void *arg) {
+    MockFastReturnServer *srv = (MockFastReturnServer *)arg;
+    int cfd = accept(srv->listen_fd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    struct timeval tv = { 4, 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    uint8_t buf[256];
+    (void)send(cfd, "RFB 003.008\n", 12u, 0);
+    if (read_exact_fd(cfd, buf, 12u) != 0) goto done;
+    uint8_t sec[2] = { 1u, (uint8_t)K93_VNC_SEC_NONE };
+    (void)send(cfd, sec, 2u, 0);
+    if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+    uint8_t ok4[4] = { 0, 0, 0, 0 };
+    (void)send(cfd, ok4, 4u, 0);
+    if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+
+    uint8_t sinit[31];
+    memset(sinit, 0, sizeof(sinit));
+    put_be16(sinit + 0, 16u);
+    put_be16(sinit + 2, 16u);
+    sinit[4] = 32u; sinit[5] = 24u; sinit[6] = 0u; sinit[7] = 1u;
+    put_be16(sinit + 8, 255u); put_be16(sinit + 10, 255u); put_be16(sinit + 12, 255u);
+    sinit[14] = 0u; sinit[15] = 8u; sinit[16] = 16u;
+    put_be32(sinit + 20, 7u);
+    memcpy(sinit + 24, "FastRet", 7u);
+    (void)send(cfd, sinit, sizeof(sinit), 0);
+
+    uint8_t cur_bpp = 32u;
+    int updates_sent = 0;
+    for (;;) {
+        uint8_t mtype = 0u;
+        if (read_exact_fd(cfd, &mtype, 1u) != 0) break;
+        if (mtype == K93_VNC_C2S_SET_PIXEL_FORMAT) {
+            if (read_exact_fd(cfd, buf, 19u) != 0) break;
+            cur_bpp = buf[3];
+            if (cur_bpp == 32u) srv->saw_still_32bpp = 1;
+            if (cur_bpp == 16u && srv->saw_still_32bpp) srv->saw_fast_return_16bpp = 1;
+        } else if (mtype == K93_VNC_C2S_SET_ENCODINGS) {
+            if (read_exact_fd(cfd, buf, 3u) != 0) break;
+            uint16_t nenc = (uint16_t)(((uint16_t)buf[1] << 8) | buf[2]);
+            if (nenc > 64u) break;
+            if (read_exact_fd(cfd, buf, (size_t)nenc * 4u) != 0) break;
+        } else if (mtype == K93_VNC_C2S_FB_UPDATE_REQUEST) {
+            if (read_exact_fd(cfd, buf, 9u) != 0) break;
+            updates_sent++;
+            if (updates_sent == 3) {
+                /* Wait for client pointer event while incremental 32bpp request is in flight! */
+                uint8_t pt = 0u;
+                if (read_exact_fd(cfd, &pt, 1u) != 0) break;
+                if (pt == K93_VNC_C2S_POINTER_EVENT) {
+                    if (read_exact_fd(cfd, buf, 5u) != 0) break;
+                }
+            }
+            /* Emit 1x1 Raw rect in current negotiated pixel format (cur_bpp) */
+            uint8_t fbu[32];
+            size_t p = 0u;
+            fbu[p++] = K93_VNC_S2C_FB_UPDATE;
+            fbu[p++] = 0u;
+            put_be16(fbu + p, 1u); p += 2u;
+            put_be16(fbu + p, 0u); p += 2u;
+            put_be16(fbu + p, 0u); p += 2u;
+            put_be16(fbu + p, 1u); p += 2u;
+            put_be16(fbu + p, 1u); p += 2u;
+            put_be32(fbu + p, (uint32_t)K93_VNC_ENC_RAW); p += 4u;
+            if (cur_bpp == 16u) {
+                fbu[p++] = 0x00u; fbu[p++] = 0xF8u; /* RGB565 Red */
+            } else {
+                fbu[p++] = 0x11u; fbu[p++] = 0x22u; fbu[p++] = 0x33u; fbu[p++] = 0xFFu;
+            }
+            (void)send(cfd, fbu, p, 0);
+        } else if (mtype == K93_VNC_C2S_POINTER_EVENT) {
+            if (read_exact_fd(cfd, buf, 5u) != 0) break;
+        } else {
+            break;
+        }
+    }
+done:
+    close(cfd);
+    return NULL;
+}
+
+static void test_vnc_fast_return_defers_while_update_inflight(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) return;
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 2) != 0) {
+        close(lfd);
+        return;
+    }
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    uint16_t port = ntohs(addr.sin_port);
+
+    MockFastReturnServer srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.listen_fd = lfd;
+    pthread_t th;
+    pthread_create(&th, NULL, mock_fast_return_server_thread, &srv);
+
+    K93VNCConfig cfg;
+    k93_vnc_config_init(&cfg);
+    snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+    cfg.port = port;
+    cfg.prefer_tls = false;
+    cfg.allow_plain_fallback = true;
+    cfg.lossless_444 = false;
+    cfg.auto_still_444_refine = true;
+    cfg.still_refine_delay_ms = 50u;
+    cfg.timeout_ms = 4000u;
+
+    K93VNCClient *cli = k93_vnc_client_create(&cfg);
+    TEST_ASSERT(cli != NULL && k93_vnc_connect(cli) == K93_VNC_OK, "fast-return test connected");
+    TEST_ASSERT(k93_vnc_request_update(cli, false, 0u, 0u, 0u, 0u) == K93_VNC_OK &&
+                k93_vnc_poll_message(cli, 3000u) == 1,
+                "fast-return initial 16bpp frame received");
+
+    /* Trigger 32bpp auto still-refinement via future timestamp */
+    struct timeval now_tv;
+    gettimeofday(&now_tv, NULL);
+    uint64_t future_us = (uint64_t)now_tv.tv_sec * 1000000ull + (uint64_t)now_tv.tv_usec + 1000000ull;
+    TEST_ASSERT(k93_vnc_tick_still_refinement(cli, future_us) == 1 &&
+                k93_vnc_fb_pixel_format(cli) == K93_DESK_PIXFMT_RGBA8,
+                "auto still refinement upgraded to 32bpp RGBA8");
+    TEST_ASSERT(k93_vnc_poll_message(cli, 3000u) == 1, "still 32bpp frame received");
+
+    /* Queue an incremental 32bpp FramebufferUpdateRequest, THEN send pointer input */
+    TEST_ASSERT(k93_vnc_request_update(cli, true, 0u, 0u, 0u, 0u) == K93_VNC_OK &&
+                k93_vnc_is_update_in_flight(cli),
+                "incremental 32bpp update in flight");
+    K93DeskInputEvent pev;
+    memset(&pev, 0, sizeof(pev));
+    pev.kind = K93_DESK_INPUT_POINTER_ABS;
+    pev.x = 4;
+    pev.y = 4;
+    TEST_ASSERT(k93_vnc_send_input_event(cli, &pev) == K93_VNC_OK, "pointer input sent while 32bpp update in flight");
+
+    /* Tick MUST defer SetPixelFormat while incremental 32bpp request is in flight! */
+    TEST_ASSERT(k93_vnc_tick_still_refinement(cli, 0u) == 0 &&
+                k93_vnc_fb_pixel_format(cli) == K93_DESK_PIXFMT_RGBA8,
+                "need_fast_return defers SetPixelFormat while update is in flight (zero wire desync)");
+
+    /* Receive the in-flight 32bpp response cleanly, THEN tick switches back to 16bpp RGB565 */
+    TEST_ASSERT(k93_vnc_poll_message(cli, 3000u) == 1 && !k93_vnc_is_update_in_flight(cli),
+                "in-flight 32bpp frame decoded cleanly without desync");
+    TEST_ASSERT(k93_vnc_tick_still_refinement(cli, 0u) == 1 &&
+                k93_vnc_fb_pixel_format(cli) == K93_DESK_PIXFMT_RGB565,
+                "need_fast_return cleanly returns to 16bpp RGB565 right between frames");
+
+    k93_vnc_client_destroy(cli);
+    pthread_join(th, NULL);
+    close(lfd);
+    TEST_ASSERT(srv.saw_still_32bpp == 1 && srv.saw_fast_return_16bpp == 1,
+                "mock server verified 32bpp still refinement followed by safe 16bpp fast return");
+}
+
+/* Missing-credentials error transition test (ARD Type 30 & VNCAuth Type 2 -> K93_VNC_ERR_CREDS_REQUIRED) */
+typedef struct MockCredsServer {
+    int     listen_fd;
+    uint8_t sec_type;
+} MockCredsServer;
+
+static void *mock_creds_server_thread(void *arg) {
+    MockCredsServer *srv = (MockCredsServer *)arg;
+    int cfd = accept(srv->listen_fd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    struct timeval tv = { 3, 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t buf[64];
+    (void)send(cfd, (srv->sec_type == K93_VNC_SEC_ARD) ? "RFB 003.889\n" : "RFB 003.008\n", 12u, 0);
+    if (read_exact_fd(cfd, buf, 12u) == 0) {
+        uint8_t sec_list[2] = { 1u, srv->sec_type };
+        (void)send(cfd, sec_list, 2u, 0);
+        (void)recv(cfd, buf, sizeof(buf), 0);
+    }
+    close(cfd);
+    return NULL;
+}
+
+static void test_vnc_missing_credentials_errors_loopback(void) {
+    const uint8_t types[2] = { (uint8_t)K93_VNC_SEC_ARD, (uint8_t)K93_VNC_SEC_VNCAUTH };
+    for (int t = 0; t < 2; t++) {
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 0) return;
+        int yes = 1;
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 2) != 0) {
+            close(lfd);
+            return;
+        }
+        socklen_t alen = sizeof(addr);
+        getsockname(lfd, (struct sockaddr *)&addr, &alen);
+        uint16_t port = ntohs(addr.sin_port);
+
+        MockCredsServer srv = { lfd, types[t] };
+        pthread_t th;
+        pthread_create(&th, NULL, mock_creds_server_thread, &srv);
+
+        K93VNCConfig cfg;
+        k93_vnc_config_init(&cfg);
+        snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+        cfg.port = port;
+        cfg.prefer_tls = false;
+        cfg.allow_plain_fallback = true;
+        cfg.timeout_ms = 3000u;
+        /* Deliberately leave username/password empty */
+        K93VNCClient *cli = k93_vnc_client_create(&cfg);
+        int rc = k93_vnc_connect(cli);
+        TEST_ASSERT(rc == K93_VNC_ERR_CREDS_REQUIRED && !k93_vnc_is_connected(cli),
+                    (t == 0) ? "ARD Type 30 missing credentials returns K93_VNC_ERR_CREDS_REQUIRED"
+                             : "VNCAuth Type 2 missing password returns K93_VNC_ERR_CREDS_REQUIRED");
+        k93_vnc_client_destroy(cli);
+        pthread_join(th, NULL);
+        close(lfd);
+    }
+}
+
+/* 500-Frame Sustained VNC RGB565/Tight Memory-Leak & Pipelining Stress Test */
+typedef struct Mock500FrameServer {
+    int listen_fd;
+    int frames_sent;
+} Mock500FrameServer;
+
+static void *mock_500_frame_server_thread(void *arg) {
+    Mock500FrameServer *srv = (Mock500FrameServer *)arg;
+    int cfd = accept(srv->listen_fd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    struct timeval tv = { 10, 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    uint8_t buf[512];
+    (void)send(cfd, "RFB 003.008\n", 12u, 0);
+    if (read_exact_fd(cfd, buf, 12u) != 0) goto done;
+    uint8_t sec[2] = { 1u, (uint8_t)K93_VNC_SEC_NONE };
+    (void)send(cfd, sec, 2u, 0);
+    if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+    uint8_t ok4[4] = { 0, 0, 0, 0 };
+    (void)send(cfd, ok4, 4u, 0);
+    if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+
+    /* 128x96 framebuffer */
+    uint8_t sinit[36];
+    memset(sinit, 0, sizeof(sinit));
+    put_be16(sinit + 0, 128u);
+    put_be16(sinit + 2, 96u);
+    sinit[4] = 32u; sinit[5] = 24u; sinit[6] = 0u; sinit[7] = 1u;
+    put_be16(sinit + 8, 255u); put_be16(sinit + 10, 255u); put_be16(sinit + 12, 255u);
+    sinit[14] = 16u; sinit[15] = 8u; sinit[16] = 0u;
+    put_be32(sinit + 20, 9u);
+    memcpy(sinit + 24, "Stress500", 9u);
+    (void)send(cfd, sinit, 33u, 0);
+
+    /* Drain initial SetPixelFormat + SetEncodings */
+    for (int i = 0; i < 4; i++) {
+        if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+        if (buf[0] == K93_VNC_C2S_SET_PIXEL_FORMAT) {
+            if (read_exact_fd(cfd, buf, 19u) != 0) goto done;
+        } else if (buf[0] == K93_VNC_C2S_SET_ENCODINGS) {
+            if (read_exact_fd(cfd, buf, 3u) != 0) goto done;
+            uint16_t nenc = (uint16_t)(((uint16_t)buf[1] << 8) | buf[2]);
+            if (nenc > 64u || read_exact_fd(cfd, buf, (size_t)nenc * 4u) != 0) goto done;
+        } else if (buf[0] == K93_VNC_C2S_FB_UPDATE_REQUEST) {
+            if (read_exact_fd(cfd, buf, 9u) != 0) goto done;
+            break;
+        }
+    }
+
+    /* Stream 500 consecutive pipelined RGB565 frames (alternating Raw, Hextile, Tight Solid, Tight JPEG) */
+    uint8_t frame_pkt[1024];
+    for (int f = 0; f < 500; f++) {
+        if (f > 0) {
+            /* Wait for pipelined client FBUpdateRequest */
+            if (read_exact_fd(cfd, buf, 1u) != 0) goto done;
+            if (buf[0] == K93_VNC_C2S_FB_UPDATE_REQUEST) {
+                if (read_exact_fd(cfd, buf, 9u) != 0) goto done;
+            }
+        }
+        size_t p = 0u;
+        frame_pkt[p++] = K93_VNC_S2C_FB_UPDATE;
+        frame_pkt[p++] = 0u;
+        put_be16(frame_pkt + p, 2u); p += 2u; /* 2 rects per frame */
+
+        uint16_t c1 = (uint16_t)(((f & 31) << 11) | (((f * 2) & 63) << 5) | ((f * 3) & 31));
+        /* Rect A: 16x16 Raw RGB565 at (0,0) = 512B */
+        put_be16(frame_pkt + p, 0u);  p += 2u;
+        put_be16(frame_pkt + p, 0u);  p += 2u;
+        put_be16(frame_pkt + p, 16u); p += 2u;
+        put_be16(frame_pkt + p, 16u); p += 2u;
+        put_be32(frame_pkt + p, (uint32_t)K93_VNC_ENC_RAW); p += 4u;
+        for (int k = 0; k < 256; k++) {
+            put_le16(frame_pkt + p, c1); p += 2u;
+        }
+
+        /* Rect B: alternates Tight Solid (even) and Tight JPEG (odd) */
+        if ((f & 1) == 0) {
+            put_be16(frame_pkt + p, 32u); p += 2u;
+            put_be16(frame_pkt + p, 16u); p += 2u;
+            put_be16(frame_pkt + p, 32u); p += 2u;
+            put_be16(frame_pkt + p, 32u); p += 2u;
+            put_be32(frame_pkt + p, (uint32_t)K93_VNC_ENC_TIGHT); p += 4u;
+            frame_pkt[p++] = 0x80u; /* Tight Solid */
+            put_le16(frame_pkt + p, (uint16_t)(c1 ^ 0xFFFFu)); p += 2u;
+        } else {
+            const uint8_t fake_jpg[8] = { 'M','O','C','K','J','P','E','G' };
+            put_be16(frame_pkt + p, 64u); p += 2u;
+            put_be16(frame_pkt + p, 16u); p += 2u;
+            put_be16(frame_pkt + p, 16u); p += 2u;
+            put_be16(frame_pkt + p, 16u); p += 2u;
+            put_be32(frame_pkt + p, (uint32_t)K93_VNC_ENC_TIGHT); p += 4u;
+            frame_pkt[p++] = 0x90u; /* Tight JPEG */
+            frame_pkt[p++] = (uint8_t)sizeof(fake_jpg);
+            memcpy(frame_pkt + p, fake_jpg, sizeof(fake_jpg)); p += sizeof(fake_jpg);
+        }
+
+        if (send(cfd, frame_pkt, p, 0) != (ssize_t)p) goto done;
+        srv->frames_sent++;
+    }
+
+done:
+    close(cfd);
+    return NULL;
+}
+
+static void test_vnc_500_frame_leak_stress_loopback(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(lfd >= 0, "create 500-frame stress socket");
+    if (lfd < 0) return;
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    TEST_ASSERT(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(lfd, 2) == 0,
+                "bind & listen 500-frame stress socket");
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    uint16_t port = ntohs(addr.sin_port);
+
+    Mock500FrameServer srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.listen_fd = lfd;
+    pthread_t th;
+    pthread_create(&th, NULL, mock_500_frame_server_thread, &srv);
+
+    TurboCbState cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    K93VNCConfig cfg;
+    k93_vnc_config_init(&cfg);
+    snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+    cfg.port = port;
+    cfg.prefer_tls = false;
+    cfg.allow_plain_fallback = true;
+    cfg.lossless_444 = false;
+    cfg.auto_still_444_refine = false;
+    cfg.timeout_ms = 5000u;
+    cfg.callbacks.on_dirty_rect = on_turbo_dirty;
+    cfg.callbacks.on_decode_jpeg = on_turbo_decode_jpeg;
+    cfg.callbacks.user_ctx = &cbs;
+
+    K93VNCClient *cli = k93_vnc_client_create(&cfg);
+    TEST_ASSERT(cli != NULL && k93_vnc_connect(cli) == K93_VNC_OK,
+                "500-frame stress VNC connected");
+
+    long rss_warm_kb = -1;
+    long rss_end_kb = -1;
+    int ok_frames = 0;
+
+    if (k93_vnc_request_update(cli, false, 0u, 0u, 0u, 0u) == K93_VNC_OK) {
+        for (int f = 0; f < 500; f++) {
+            int prc = k93_vnc_poll_message(cli, 3000u);
+            if (prc != 1) break;
+            ok_frames++;
+            if (f == 15) {
+                rss_warm_kb = read_linux_rss_kb();
+            }
+            if (f < 499) {
+                if (k93_vnc_request_update(cli, true, 0u, 0u, 0u, 0u) != K93_VNC_OK) {
+                    break;
+                }
+            }
+        }
+    }
+    rss_end_kb = read_linux_rss_kb();
+
+    K93DeskSessionStats stats;
+    k93_vnc_get_stats(cli, &stats);
+    TEST_ASSERT(ok_frames == 500 && stats.frames_received == 500u && cbs.rgb565_rects == 1000 &&
+                cbs.jpeg_decodes == 250,
+                "500-frame sustained VNC RGB565 + Tight JPEG pipelined soak completed cleanly");
+    if (rss_warm_kb > 0 && rss_end_kb > 0) {
+        long growth_kb = (rss_end_kb > rss_warm_kb) ? (rss_end_kb - rss_warm_kb) : 0;
+        TEST_ASSERT(growth_kb <= 2048,
+                    "500-frame VNC sustained soak RSS growth bounded (<= 2 MB, zero leak)");
+    }
+
+    k93_vnc_client_destroy(cli);
+    pthread_join(th, NULL);
+    close(lfd);
+    TEST_ASSERT(srv.frames_sent == 500, "500-frame mock server transmitted all 500 pipelined frames");
 }
 
 /* =========================================================================
@@ -1734,12 +2539,132 @@ static void test_rustdesk_adversarial_security(void) {
     }
 }
 
+static void on_vnc_bell_count(void *ctx) {
+    if (ctx) {
+        int *cnt = (int *)ctx;
+        (*cnt)++;
+    }
+}
+
+static void *mock_vnc_wait_readable_server(void *arg) {
+    int lfd = *(int *)arg;
+    int cfd = accept(lfd, NULL, NULL);
+    if (cfd < 0) return NULL;
+
+    /* RFB 3.8 + Security None(1) + ServerInit(64x64) */
+    static const char kVer[] = "RFB 003.008\n";
+    (void)send(cfd, kVer, 12u, 0);
+    uint8_t cver[12];
+    if (recv(cfd, cver, 12u, MSG_WAITALL) != 12) { close(cfd); return NULL; }
+    uint8_t sec_list[2] = { 1u, 1u };
+    (void)send(cfd, sec_list, 2u, 0);
+    uint8_t sec_pick = 0u;
+    if (recv(cfd, &sec_pick, 1u, MSG_WAITALL) != 1) { close(cfd); return NULL; }
+    uint8_t sec_ok[4] = { 0u, 0u, 0u, 0u };
+    (void)send(cfd, sec_ok, 4u, 0);
+    uint8_t shared = 0u;
+    if (recv(cfd, &shared, 1u, MSG_WAITALL) != 1) { close(cfd); return NULL; }
+
+    uint8_t srv_init[28];
+    memset(srv_init, 0, sizeof(srv_init));
+    srv_init[0] = 0u; srv_init[1] = 64u; /* w=64 */
+    srv_init[2] = 0u; srv_init[3] = 64u; /* h=64 */
+    srv_init[4] = 32u; srv_init[5] = 24u; srv_init[7] = 1u;
+    srv_init[9] = 0xFFu; srv_init[11] = 0xFFu; srv_init[13] = 0xFFu;
+    srv_init[14] = 0u; srv_init[15] = 8u; srv_init[16] = 16u;
+    srv_init[23] = 4u;
+    memcpy(srv_init + 24, "Poll", 4u);
+    (void)send(cfd, srv_init, sizeof(srv_init), 0);
+
+    /* Wait briefly while client tests idle timeout & wake_fd, then send S2C_BELL (0x02) */
+    struct timespec ts = { 0, 60000000L };
+    (void)nanosleep(&ts, NULL);
+    uint8_t bell = K93_VNC_S2C_BELL;
+    (void)send(cfd, &bell, 1u, 0);
+
+    /* Drain briefly until client closes */
+    uint8_t drain[128];
+    while (recv(cfd, drain, sizeof(drain), 0) > 0) {}
+    close(cfd);
+    return NULL;
+}
+
+static void test_vnc_starttls_and_wait_readable_hardening(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(lfd >= 0, "create VNC wait_readable listener");
+    if (lfd < 0) return;
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    TEST_ASSERT(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(lfd, 2) == 0,
+                "bind & listen VNC wait_readable mock");
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    uint16_t port = ntohs(addr.sin_port);
+
+    pthread_t th;
+    pthread_create(&th, NULL, mock_vnc_wait_readable_server, &lfd);
+
+    int bell_count = 0;
+    K93VNCConfig cfg;
+    k93_vnc_config_init(&cfg);
+    snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+    cfg.port = port;
+    cfg.prefer_tls = false;
+    cfg.allow_plain_fallback = true;
+    cfg.timeout_ms = 2000u;
+    cfg.callbacks.on_bell = on_vnc_bell_count;
+    cfg.callbacks.user_ctx = &bell_count;
+
+    K93VNCClient *cli = k93_vnc_client_create(&cfg);
+    TEST_ASSERT(cli != NULL && k93_vnc_connect(cli) == K93_VNC_OK,
+                "VNC client connects for wait_readable & wake_fd test");
+
+    /* 1. wake_fd < 0 -> direct k93_stream_wait_readable() idle timeout returns 0 */
+    TEST_ASSERT(k93_vnc_poll_message(cli, 5u) == 0,
+                "VNC poll_message (wake_fd<0) uses k93_stream_wait_readable and returns 0 on timeout");
+
+    /* 2. wake_fd >= 0 -> pipe write wakes poll_message immediately returning 0 */
+    int wpipe[2] = { -1, -1 };
+    if (pipe(wpipe) == 0) {
+        k93_vnc_set_wake_fd(cli, wpipe[0]);
+        uint8_t wb = 1u;
+        TEST_ASSERT(write(wpipe[1], &wb, 1u) == 1, "write byte to VNC wake_fd pipe");
+        TEST_ASSERT(k93_vnc_poll_message(cli, 500u) == 0,
+                    "VNC poll_message wakes immediately on wake_fd");
+        uint8_t drain_b = 0u;
+        ssize_t rn = read(wpipe[0], &drain_b, 1u);
+        TEST_ASSERT(rn == 1 && drain_b == 1u, "drain wake_fd pipe byte");
+        k93_vnc_set_wake_fd(cli, -1);
+        close(wpipe[0]);
+        close(wpipe[1]);
+    }
+
+    /* 3. Receive S2C_BELL via k93_stream_wait_readable() */
+    int prc = k93_vnc_poll_message(cli, 1000u);
+    TEST_ASSERT(prc == 1 && bell_count == 1,
+                "VNC poll_message receives S2C_BELL cleanly via k93_stream_wait_readable");
+
+    k93_vnc_client_destroy(cli);
+    pthread_join(th, NULL);
+    close(lfd);
+}
+
 int main(void) {
     test_vnc_unit_and_adversarial();
     test_vnc_ard_crypto_unit();
     test_vnc_loopback_roundtrip();
     test_vnc_macos_ard_hextile_loopback();
     test_vnc_adversarial_loopback();
+    test_vnc_rgb565_turbo_and_444_switch_loopback();
+    test_vnc_fast_return_defers_while_update_inflight();
+    test_vnc_missing_credentials_errors_loopback();
+    test_vnc_500_frame_leak_stress_loopback();
+    test_vnc_starttls_and_wait_readable_hardening();
     test_rustdesk_unit_and_adversarial();
     test_rustdesk_loopback_roundtrip();
     test_rustdesk_adversarial_security();

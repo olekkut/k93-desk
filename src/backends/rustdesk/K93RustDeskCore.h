@@ -42,7 +42,7 @@ extern "C" {
 #define K93_RD_MAX_PACKET_BYTES    (4u * 1024u * 1024u)
 #define K93_RD_MAX_STRING_LEN      256u
 #define K93_RD_MAX_CLIPBOARD_BYTES 65536u
-#define K93_RD_DEFAULT_TIMEOUT_MS  10000u
+#define K93_RD_DEFAULT_TIMEOUT_MS  5000u
 #define K93_RD_KEY_LEN             32u
 #define K93_RD_CHACHA_NONCE_LEN    12u
 #define K93_RD_NACL_NONCE_LEN      24u

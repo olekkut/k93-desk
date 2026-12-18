@@ -1700,18 +1700,55 @@ struct K93RDClient {
     K93RDPeerInfo   peer_info;
     uint32_t        frame_index;
 
+    /* Reusable bounded scratch buffers (zero per-frame malloc/free in steady state) */
+    uint8_t        *rx_wire_buf;
+    size_t          rx_wire_cap;
+    uint8_t        *rx_plain_buf;
+    size_t          rx_plain_cap;
+    uint8_t        *tx_enc_buf;
+    size_t          tx_enc_cap;
+
     /* Telemetry */
     uint64_t        frames_received;
     uint64_t        rejected_non_h264;
     uint64_t        bytes_received;
     uint64_t        bytes_sent;
     uint64_t        connect_start_us;
+    uint64_t        login_req_sent_us;
     uint64_t        last_fps_us;
     uint64_t        fps_frame_accum;
     float           current_fps;
     float           rtt_ms;
     char            last_error[K93_DESK_STATUS_MSG_MAX];
 };
+
+static int k93_rd_ensure_buf(uint8_t **buf, size_t *cap, size_t need, size_t hard_max) {
+    if (need > hard_max) {
+        return K93_RD_ERR_BOUNDS;
+    }
+    size_t eff_need = (need > 0u) ? need : 1u;
+    if (*buf && *cap >= eff_need) {
+        return K93_RD_OK;
+    }
+    size_t new_cap = (*cap > 0u) ? *cap : 4096u;
+    while (new_cap < eff_need) {
+        if (new_cap > hard_max / 2u) {
+            new_cap = hard_max;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    if (new_cap < eff_need) {
+        new_cap = eff_need;
+    }
+    uint8_t *nb = (uint8_t *)realloc(*buf, new_cap);
+    if (!nb) {
+        return K93_RD_ERR_OOM;
+    }
+    *buf = nb;
+    *cap = new_cap;
+    return K93_RD_OK;
+}
 
 static bool k93_rd_is_interrupted(K93RDClient *c) {
     if (!c) {
@@ -1796,18 +1833,17 @@ static int k93_rd_read_raw_frame(K93RDClient *c, uint8_t **out_buf, size_t *out_
         return rc;
     }
 
-    uint8_t *buf = (uint8_t *)malloc(plen > 0u ? plen : 1u);
-    if (!buf) {
-        return K93_RD_ERR_OOM;
+    rc = k93_rd_ensure_buf(&c->rx_wire_buf, &c->rx_wire_cap, plen, K93_RD_MAX_PACKET_BYTES);
+    if (rc != K93_RD_OK) {
+        return rc;
     }
     if (plen > 0u) {
-        rc = k93_rd_read_exact(c, buf, plen);
+        rc = k93_rd_read_exact(c, c->rx_wire_buf, plen);
         if (rc != K93_RD_OK) {
-            free(buf);
             return rc;
         }
     }
-    *out_buf = buf;
+    *out_buf = c->rx_wire_buf;
     *out_len = plen;
     return K93_RD_OK;
 }
@@ -1824,13 +1860,13 @@ static int k93_rd_send_message(K93RDClient *c, const uint8_t *msg, size_t len) {
         return K93_RD_ERR_BOUNDS;
     }
     size_t enc_len = len + K93_RD_TAG_LEN;
-    uint8_t *enc = (uint8_t *)malloc(enc_len);
-    if (!enc) {
-        return K93_RD_ERR_OOM;
+    int brc = k93_rd_ensure_buf(&c->tx_enc_buf, &c->tx_enc_cap, enc_len, K93_RD_MAX_PACKET_BYTES);
+    if (brc != K93_RD_OK) {
+        return brc;
     }
+    uint8_t *enc = c->tx_enc_buf;
 
     if (c->tx_seq == UINT64_MAX) {
-        free(enc);
         return K93_RD_ERR_CRYPTO;
     }
     c->tx_seq++;
@@ -1855,7 +1891,6 @@ static int k93_rd_send_message(K93RDClient *c, const uint8_t *msg, size_t len) {
         rc = k93_rd_write_raw_frame(c, enc, enc_len);
     }
     k93_rd_secure_zero(enc, enc_len);
-    free(enc);
     return rc;
 }
 
@@ -1877,21 +1912,18 @@ static int k93_rd_recv_message(K93RDClient *c, uint8_t **out_msg, size_t *out_le
     }
 
     if (wire_len < K93_RD_TAG_LEN) {
-        free(wire);
         k93_rd_set_err(c, "Encrypted RustDesk packet truncated");
         return K93_RD_ERR_CRYPTO;
     }
 
     size_t pt_len = wire_len - K93_RD_TAG_LEN;
-    uint8_t *pt = (uint8_t *)malloc(pt_len > 0u ? pt_len : 1u);
-    if (!pt) {
-        free(wire);
-        return K93_RD_ERR_OOM;
+    rc = k93_rd_ensure_buf(&c->rx_plain_buf, &c->rx_plain_cap, pt_len, K93_RD_MAX_PACKET_BYTES);
+    if (rc != K93_RD_OK) {
+        return rc;
     }
+    uint8_t *pt = c->rx_plain_buf;
 
     if (c->rx_seq == UINT64_MAX) {
-        free(wire);
-        free(pt);
         return K93_RD_ERR_CRYPTO;
     }
     c->rx_seq++;
@@ -1913,12 +1945,10 @@ static int k93_rd_recv_message(K93RDClient *c, uint8_t **out_msg, size_t *out_le
         rc = K93_RD_ERR_CRYPTO;
     }
 
-    free(wire);
     if (rc != K93_RD_OK) {
         if (pt_len > 0u) {
             k93_rd_secure_zero(pt, pt_len);
         }
-        free(pt);
         k93_rd_set_err(c, "RustDesk packet authentication failed");
         return rc;
     }
@@ -2163,6 +2193,7 @@ static int k93_rd_dispatch_message(K93RDClient *c,
                 if (rc != K93_RD_OK) {
                     return rc;
                 }
+                c->login_req_sent_us = k93_rd_now_us();
                 rc = k93_rd_send_message(c, lr_msg, lr_len);
                 k93_rd_secure_zero(lr_msg, sizeof(lr_msg));
                 if (rc != K93_RD_OK) {
@@ -2175,6 +2206,20 @@ static int k93_rd_dispatch_message(K93RDClient *c,
                 if (c->cfg.cipher_mode != K93_RD_CIPHER_NONE && !c->cipher_active) {
                     k93_rd_set_err(c, "RustDesk refused unencrypted login response");
                     return K93_RD_ERR_CRYPTO;
+                }
+                if (c->login_req_sent_us > 0u) {
+                    uint64_t now_lr = k93_rd_now_us();
+                    if (now_lr >= c->login_req_sent_us) {
+                        uint64_t diff_us = now_lr - c->login_req_sent_us;
+                        float sample_ms = (diff_us > 0u) ? (float)((double)diff_us / 1000.0) : 0.5f;
+                        if (sample_ms < 0.1f) sample_ms = 0.1f;
+                        if (sample_ms <= 15000.0f) {
+                            c->rtt_ms = (c->rtt_ms <= 0.0f)
+                                ? sample_ms
+                                : (0.75f * c->rtt_ms + 0.25f * sample_ms);
+                        }
+                    }
+                    c->login_req_sent_us = 0u;
                 }
                 char err_str[128] = { 0 };
                 K93PBReader lr;
@@ -2261,7 +2306,12 @@ static int k93_rd_dispatch_message(K93RDClient *c,
                 if (from_client && ts > 0) {
                     uint64_t now = k93_rd_now_us();
                     if (now > (uint64_t)ts) {
-                        c->rtt_ms = (float)((double)(now - (uint64_t)ts) / 1000.0);
+                        float sample_ms = (float)((double)(now - (uint64_t)ts) / 1000.0);
+                        if (sample_ms >= 0.05f && sample_ms <= 30000.0f) {
+                            c->rtt_ms = (c->rtt_ms <= 0.0f)
+                                ? sample_ms
+                                : (0.75f * c->rtt_ms + 0.25f * sample_ms);
+                        }
                     }
                 } else {
                     /* Echo server ping back */
@@ -2359,17 +2409,26 @@ static int k93_rd_udp_exchange(const char *host,
         return K93_RD_ERR_RENDEZVOUS;
     }
 
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (fd < 0) {
-        freeaddrinfo(res);
-        return K93_RD_ERR_IO;
+    /* Iterate all resolved addrinfo entries so dual-stack Tailscale .ts.net (AAAA+A) works reliably. */
+    int fd = -1;
+    int last_rc = K93_RD_ERR_IO;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        int cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (cand < 0) {
+            continue;
+        }
+        ssize_t sn = sendto(cand, req, req_len, 0, ai->ai_addr, ai->ai_addrlen);
+        if (sn < 0 || (size_t)sn != req_len) {
+            close(cand);
+            last_rc = K93_RD_ERR_IO;
+            continue;
+        }
+        fd = cand;
+        break;
     }
-
-    ssize_t sn = sendto(fd, req, req_len, 0, res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);
-    if (sn < 0 || (size_t)sn != req_len) {
-        close(fd);
-        return K93_RD_ERR_IO;
+    if (fd < 0) {
+        return last_rc;
     }
 
     struct pollfd pfd;
@@ -2527,10 +2586,9 @@ static int k93_rd_session_handshake(K93RDClient *c) {
             return rc;
         }
         rc = k93_rd_dispatch_message(c, msg, len, &login_done);
-        if (len > 0u) {
+        if (len > 0u && msg) {
             k93_rd_secure_zero(msg, len);
         }
-        free(msg);
         if (rc != K93_RD_OK) {
             return rc;
         }
@@ -2621,6 +2679,24 @@ void k93_rd_client_destroy(K93RDClient *client) {
         return;
     }
     k93_rd_disconnect(client);
+    if (client->rx_wire_buf) {
+        k93_rd_secure_zero(client->rx_wire_buf, client->rx_wire_cap);
+        free(client->rx_wire_buf);
+        client->rx_wire_buf = NULL;
+        client->rx_wire_cap = 0u;
+    }
+    if (client->rx_plain_buf) {
+        k93_rd_secure_zero(client->rx_plain_buf, client->rx_plain_cap);
+        free(client->rx_plain_buf);
+        client->rx_plain_buf = NULL;
+        client->rx_plain_cap = 0u;
+    }
+    if (client->tx_enc_buf) {
+        k93_rd_secure_zero(client->tx_enc_buf, client->tx_enc_cap);
+        free(client->tx_enc_buf);
+        client->tx_enc_buf = NULL;
+        client->tx_enc_cap = 0u;
+    }
     k93_rd_secure_zero(client->cfg.password, sizeof(client->cfg.password));
     k93_rd_secure_zero(client->cfg.preshared_key, sizeof(client->cfg.preshared_key));
     k93_rd_secure_zero(client->cfg.licence_key, sizeof(client->cfg.licence_key));
@@ -2886,7 +2962,6 @@ int k93_rd_poll_message(K93RDClient *client, uint32_t timeout_ms) {
         return rc;
     }
     rc = k93_rd_dispatch_message(client, msg, len, NULL);
-    free(msg);
     return (rc == K93_RD_OK) ? 1 : rc;
 }
 
